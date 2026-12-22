@@ -1,0 +1,5 @@
+#ifdef SONORA_PACKAGED
+101 RCDATA "target/sonora-licenses.txt"
+#else
+101 RCDATA "LICENSE"
+#endif
