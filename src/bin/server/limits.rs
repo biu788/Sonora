@@ -220,7 +220,8 @@ impl AudioLimit {
         }
     }
     pub(super) fn check(&mut self, len: usize, now: Instant) -> AudioAction {
-        if (9..=1008).contains(&len) && self.packets.take(now) {
+        // A four-byte room ID alone is a speaking indicator, not Opus.
+        if (len == 4 || (9..=1008).contains(&len)) && self.packets.take(now) {
             AudioAction::Forward
         } else if self.excess.take(now) {
             AudioAction::Drop

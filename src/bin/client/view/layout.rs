@@ -85,6 +85,12 @@ impl InlineIcon {
 #[derive(IntoElement)]
 struct AlignedText(SharedString, Pixels, Option<InlineIcon>);
 
+// Layout snaps the two canvas edges independently to device pixels. A line
+// that fits before snapping can lose up to one physical pixel of advance.
+fn needs_ellipsis(width: Pixels, available: Pixels, scale: f32) -> bool {
+    (width - available) * scale > px(1.)
+}
+
 impl RenderOnce for AlignedText {
     fn render(self, w: &mut Window, _: &mut App) -> impl IntoElement {
         let Self(text, font_size, icon) = self;
@@ -97,7 +103,7 @@ impl RenderOnce for AlignedText {
             |_, _, _| (),
             move |bounds, _, w, cx| {
                 let available = (bounds.size.width - prefix).max(px(0.));
-                let line = if line.width > available {
+                let line = if needs_ellipsis(line.width, available, w.scale_factor()) {
                     let style = w.text_style();
                     let mut runs = vec![style.to_run(line.text.len())];
                     let visible = cx
@@ -120,6 +126,7 @@ impl RenderOnce for AlignedText {
             },
         )
         .w(width)
+        .flex_grow()
         .min_w_0()
         .h_full()
     }
@@ -353,6 +360,18 @@ mod tests {
     use super::{ButtonContent, TOOLBAR_WIDTH, action_icon_side, baseline, visible_width_ratio};
     use gpui::{Bounds, point, px, size};
 
+    #[test]
+    fn fractional_dpi_keeps_short_names_intact() {
+        for scale in [1., 1.25, 1.5, 1.75, 2.] {
+            let width = px(56.1);
+            assert!(!super::needs_ellipsis(
+                width,
+                width - px(0.95) / scale,
+                scale
+            ));
+            assert!(super::needs_ellipsis(width, px(40.), scale));
+        }
+    }
     #[test]
     fn tree_icons_follow_the_snapped_text_center() {
         // Microsoft YaHei UI at 14 px, including the semibold server label.

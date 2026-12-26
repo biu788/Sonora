@@ -102,6 +102,10 @@ fn title(s: impl Into<SharedString>, size: f32) -> Div {
 fn aligned_title(text: impl Into<SharedString>, size: f32) -> Div {
     aligned_label(text, size, FG).font_weight(FontWeight::SEMIBOLD)
 }
+fn name_tooltip(name: &str) -> impl Fn(&mut Window, &mut App) -> AnyView + use<> {
+    let text = SharedString::from(name.to_owned());
+    move |w, cx| gpui_component::tooltip::Tooltip::new(text.clone()).build(w, cx)
+}
 fn icon_row(glyph: &'static str, color: u32, caption: Div) -> Div {
     row()
         .gap_2()
@@ -691,6 +695,7 @@ impl Client {
                             .child(
                                 row()
                                     .id(("saved-server", i))
+                                    .tooltip(name_tooltip(&b.name))
                                     .cursor_pointer()
                                     .gap_3()
                                     .px_3()
@@ -999,6 +1004,8 @@ impl Client {
                                 )
                             })
                             .id("root")
+                            .w_full()
+                            .tooltip(name_tooltip(&self.world.name))
                             .h(px(38.))
                             .flex_shrink_0()
                             .pr_3()
@@ -1210,9 +1217,17 @@ impl Client {
                         )
                         .child(voice_wave(talking, 16.)),
                 )
-                .when(u.deaf || self.member_volume(uid) == 0, |s| {
-                    s.child(icon("deaf", 14., RED))
+                .when(self.member_volume(uid) == 0, |s| {
+                    s.child(
+                        div()
+                            .id(("blocked", uid as usize))
+                            .tooltip(name_tooltip(tr("已屏蔽语音")))
+                            .flex()
+                            .flex_shrink_0()
+                            .child(icon("blocked", 15., RED)),
+                    )
                 })
+                .when(u.deaf, |s| s.child(icon("deaf", 14., RED)))
                 .when(u.muted, |s| s.child(icon("mute", 14., RED)))
                 .when(compact && self.selected == Pick::Person(uid), |s| {
                     s.child(Self::detail_button(cx))
@@ -1363,7 +1378,8 @@ impl Client {
                                     u.room != 0 && self.speaking.contains_key(&id),
                                     18.,
                                 ))
-                                .child(pill(status, MINT)),
+                                .child(pill(status, MINT))
+                                .when(volume == 0, |s| s.child(icon("blocked", 15., RED))),
                         )
                         .when_some(self.members.get(&id), |s, n| {
                             let sec = n.seconds;
@@ -1412,7 +1428,7 @@ impl Client {
                             s.child(row().gap_2().child(button(
                                 cx,
                                 "silence",
-                                "",
+                                if volume == 0 { "blocked" } else { "" },
                                 if volume == 0 {
                                     tr("取消屏蔽")
                                 } else {
@@ -1476,7 +1492,12 @@ impl Client {
                     row()
                         .gap_3()
                         .child(Self::avatar_link(0, self.avatar_image(None, 48.), cx))
-                        .child(aligned_title(self.world.name.clone(), 21.).flex_1()),
+                        .child(
+                            aligned_title(self.world.name.clone(), 21.)
+                                .flex_1()
+                                .id("server-name")
+                                .tooltip(name_tooltip(&self.world.name)),
+                        ),
                 );
                 body = with_description(body, &self.world.description)
                     .child(info(tr("地址"), self.prefs.address.clone()))
@@ -1553,7 +1574,7 @@ impl Client {
         tabs.extend(
             self.private
                 .iter()
-                .map(|(id, n)| (Target::Private(*id), "chat", n.clone())),
+                .map(|chat| (Target::Private(chat.key), "chat", chat.name.clone())),
         );
         let bar = row()
             .id("tabs")
@@ -1592,7 +1613,7 @@ impl Client {
                                         .child(icon("close", 14., DIM))
                                         .on_click(cx.listener(move |this, _, w, cx| {
                                             this.private
-                                                .retain(|(id, _)| Target::Private(*id) != target);
+                                                .retain(|chat| Target::Private(chat.key) != target);
                                             if this.tab == target {
                                                 this.switch(this.room_tab(), w, cx)
                                             }
@@ -1932,6 +1953,34 @@ impl Client {
             .child(info(tr("传输加密"), "QUIC  ·  TLS 1.3"))
             .child(info(tr("语音编码"), "Opus"))
             .child(info(tr("技术栈"), "Rust  ·  GPUI"))
+            .child(
+                info_row(tr("许可证"))
+                    .child(
+                        label("AGPLv3", 14., BLUE)
+                            .id("license")
+                            .cursor_pointer()
+                            .on_click(|_, _, cx| {
+                                cx.open_url(concat!(
+                                    env!("CARGO_PKG_REPOSITORY"),
+                                    "/blob/v",
+                                    env!("CARGO_PKG_VERSION"),
+                                    "/LICENSE"
+                                ))
+                            }),
+                    )
+                    .child(
+                        label(tr("源码"), 14., BLUE)
+                            .id("source")
+                            .cursor_pointer()
+                            .on_click(|_, _, cx| {
+                                cx.open_url(concat!(
+                                    env!("CARGO_PKG_REPOSITORY"),
+                                    "/tree/v",
+                                    env!("CARGO_PKG_VERSION")
+                                ))
+                            }),
+                    ),
+            )
     }
     fn voice_settings(&self, cx: &Ctx) -> Div {
         let sound = &self.prefs.sound;
@@ -2370,7 +2419,7 @@ impl Client {
                 );
                 entry("chat", tr("发起私聊"), BLUE, Self::chat_with, id);
                 entry(
-                    "deaf",
+                    "blocked",
                     if self.member_volume(id) == 0 {
                         tr("取消屏蔽")
                     } else {
@@ -2562,7 +2611,12 @@ impl Client {
                                             if connected { MINT } else { BLUE },
                                         ),
                                     )
-                                    .child(aligned_title(b.name.clone(), 14.).flex_1())
+                                    .child(
+                                        aligned_title(b.name.clone(), 14.)
+                                            .flex_1()
+                                            .id(("bookmark-name", i))
+                                            .tooltip(name_tooltip(&b.name)),
+                                    )
                                     .when(connected, |s| s.child(pill(tr("已连接"), MINT)))
                                     .when(self.prefs.auto_connect.as_ref() == Some(&host), |s| {
                                         s.child(pill(tr("自动加入"), BLUE))

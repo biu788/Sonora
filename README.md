@@ -11,14 +11,14 @@
 
 <p align="center">
   <a href="https://github.com/biu788/Sonora/releases/latest"><img src="https://img.shields.io/github/v/release/biu788/Sonora?label=release&color=526bea" alt="最新版本"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-108979" alt="MIT"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPLv3-108979" alt="AGPL-3.0-only"></a>
 </p>
 
 <p align="center"><strong>简体中文</strong> · <a href="README.en.md">English</a></p>
 
 <p align="center">
-  <a href="https://github.com/biu788/Sonora/releases/download/v0.8.1/Sonora.0.8.1.zip"><strong>下载客户端</strong></a> ·
-  <a href="https://github.com/biu788/Sonora/releases/download/v0.8.1/Sonora.Server.0.8.1.zip"><strong>下载服务端</strong></a> ·
+  <a href="https://github.com/biu788/Sonora/releases/download/v0.8.2/Sonora.0.8.2.zip"><strong>下载客户端</strong></a> ·
+  <a href="https://github.com/biu788/Sonora/releases/download/v0.8.2/Sonora.Server.0.8.2.zip"><strong>下载服务端</strong></a> ·
   <a href="docs/guide.md">使用手册</a> ·
   <a href="https://github.com/biu788/Sonora/releases">版本记录</a> ·
   <a href="https://github.com/biu788/Sonora/issues">反馈问题</a>
@@ -64,17 +64,17 @@ Windows x64 便携版分两个包。加入朋友的服务器只需下载客户�
 
 ## 从源码构建
 
-需要 Windows x64、Rust stable MSVC、Visual Studio C++ 构建工具、含 `fxc.exe` 的 Windows SDK、CMake、Ninja 和 PowerShell 7。客户端需要支持 Direct3D 11 的显卡。
+在 Windows x64 上安装 Rust stable（MSVC）、Visual Studio C++ 构建工具、含 `fxc.exe` 的 Windows SDK、CMake 和 Ninja。客户端运行时需要 Direct3D 11。
 
-在加载了 MSVC x64 环境的 PowerShell 7 中运行以下命令。
+打开 Visual Studio 的 **x64 Native Tools Command Prompt**，运行以下命令。
 
-```powershell
+```bat
 git clone https://github.com/biu788/Sonora.git
 cd Sonora
-./package.ps1
+cargo build --release --locked
 ```
 
-脚本会生成图标、运行测试并编译两端。版本号取自 `Cargo.toml`，生成 `Sonora 0.8.1.zip` 和 `Sonora Server 0.8.1.zip`。每个压缩包只含一个同名文件夹和其中的 EXE，版本号仅出现在压缩包名里。只编译可运行 `cargo build --release --locked`，产物位于 `target/release/`。
+生成的 `client.exe` 和 `server.exe` 位于 `target/release/`。需要制作便携包时，在项目根目录运行 `cargo run --release --locked --example package`。打包工具会生成图标、运行测试、编译并校验内嵌许可声明，再使用 Windows 自带的 `tar.exe` 生成 `Sonora 0.8.2.zip` 和 `Sonora Server 0.8.2.zip`。
 
 ## 反馈与贡献
 
@@ -84,4 +84,4 @@ cd Sonora
 
 ## 许可证
 
-[MIT](LICENSE) © 2026 [biu788](https://github.com/biu788)。第三方组件遵循各自许可证。两份发布程序都内嵌许可声明。在解压后的程序文件夹中打开 PowerShell，运行 `./Sonora.exe --licenses | more` 或 `& "./Sonora Server.exe" --licenses | more` 即可查看。
+© 2026 [biu788](https://github.com/biu788)。Sonora 采用 [GNU Affero 通用公共许可证第 3 版](LICENSE)（`AGPL-3.0-only`）。第三方组件遵循各自的许可证。查看[本版本源码](https://github.com/biu788/Sonora/tree/v0.8.2)或[程序内嵌的许可声明](docs/guide.md#查看许可声明)。

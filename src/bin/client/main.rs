@@ -66,6 +66,8 @@ struct Preferences {
     pins: HashMap<String, String>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     room_passwords: HashMap<String, HashMap<Id, Vec<u8>>>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    member_volumes: HashMap<String, MemberVolume>,
     muted: bool,
     deaf: bool,
 }
@@ -85,6 +87,7 @@ impl Default for Preferences {
             auto_connect: None,
             pins: HashMap::new(),
             room_passwords: HashMap::new(),
+            member_volumes: HashMap::new(),
             muted: false,
             deaf: false,
         }
@@ -96,6 +99,10 @@ impl Preferences {
             return Ok(Self::default());
         }
         let prefs: Self = load(file)?;
+        anyhow::ensure!(
+            prefs.member_volumes.values().all(MemberVolume::valid),
+            "成员音量无效"
+        );
         anyhow::ensure!((4..=254).contains(&prefs.sound.binding), "发言键无效");
         anyhow::ensure!(
             (-70..=-10).contains(&prefs.sound.threshold),
@@ -106,6 +113,13 @@ impl Preferences {
             "身份 ID 无效"
         );
         Ok(prefs)
+    }
+    fn volume_key(&self, user: &User) -> Option<String> {
+        Some(format!(
+            "{}/{}",
+            self.pins.get(&self.address)?,
+            user.identity
+        ))
     }
     fn room_secret(&self, room: Id, bytes: &[u8], encrypt: bool) -> Option<Vec<u8>> {
         let pin = self.pins.get(&self.address)?;
@@ -352,6 +366,34 @@ fn sync_status(
     }
 }
 
+// Keep the local conversation key stable. Only the destination on the wire
+// changes when the same identity rejoins with a new connection ID.
+struct PrivateChat {
+    key: Id,
+    peer: Id,
+    identity: String,
+    name: String,
+}
+impl PrivateChat {
+    fn new(user: &User) -> Self {
+        Self {
+            key: user.id,
+            peer: user.id,
+            identity: user.identity.clone(),
+            name: user.name.clone(),
+        }
+    }
+    fn rejoin(chats: &mut [Self], user: &User, world: &State) {
+        if let Some(chat) = chats
+            .iter_mut()
+            .find(|chat| chat.identity == user.identity && world.user(chat.peer).is_none())
+        {
+            chat.peer = user.id;
+            chat.name.clone_from(&user.name);
+        }
+    }
+}
+
 struct Line {
     time: String,
     target: Target,
@@ -462,7 +504,7 @@ struct Client {
     prefs: Preferences,
     cues: cues::Player,
     can_save: bool,
-    last_resize: Option<Instant>,
+    save_pending: Option<Instant>,
     addr: Field,
     bookmark_addr: Field,
     bookmark_auto: bool,
@@ -505,7 +547,7 @@ struct Client {
     panel: Option<Panel>,
     advanced: bool,
     tab: Target,
-    private: Vec<(Id, String)>,
+    private: Vec<PrivateChat>,
     unread: HashSet<Target>,
     lines: VecDeque<Line>,
     chat_log: sonora::daily_log::LogWriter,
@@ -623,12 +665,75 @@ impl Client {
         }
         cx.observe_window_activation(w, |this, w, _| this.sync_typing(w))
             .detach();
+        // WASAPI does not always report a disconnected stream promptly. Enumerate
+        // off both the UI thread and the real-time capture/playback threads.
+        cx.spawn(async move |this, cx| {
+            let mut previous = None;
+            loop {
+                let Ok((input, output, active)) = this.read_with(cx, |client, _| {
+                    let sound = &client.prefs.sound;
+                    (
+                        sound.input.clone(),
+                        sound.output.clone(),
+                        client.testing || client.room() != 0,
+                    )
+                }) else {
+                    break;
+                };
+                if active || !input.is_empty() || !output.is_empty() {
+                    let (input, output, status) = cx
+                        .background_executor()
+                        .spawn(async move {
+                            let status = [audio::probe(true, &input), audio::probe(false, &output)];
+                            (input, output, status)
+                        })
+                        .await;
+                    if this
+                        .update(cx, |client, cx| {
+                            let sound = &client.prefs.sound;
+                            if sound.input != input || sound.output != output {
+                                return;
+                            }
+                            if status[0] == audio::DeviceStatus::Missing {
+                                client.set_device(true, String::new());
+                                cx.notify();
+                            }
+                            if status[1] == audio::DeviceStatus::Missing {
+                                client.set_device(false, String::new());
+                                cx.notify();
+                            }
+                            if let Some(old) = &previous
+                                && status
+                                    .iter()
+                                    .zip(old)
+                                    .any(|(new, prior)| new.default_changed(prior))
+                                && let Some(controls) = client
+                                    .link
+                                    .as_ref()
+                                    .map(|l| &l.controls)
+                                    .or_else(|| client.test.as_ref().map(|t| &t.controls))
+                            {
+                                controls.lock().unwrap().reopen_devices = true;
+                            }
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                    previous = Some(status);
+                } else {
+                    previous = None;
+                }
+                Timer::after(Duration::from_secs(2)).await;
+            }
+        })
+        .detach();
         cx.observe_window_bounds(w, |this, w, _| {
             // GPUI reports the normal placement even while maximized or minimized.
             let size = w.window_bounds().get_bounds().size;
             if size != this.prefs.window_size.unwrap_or(DEFAULT_WINDOW_SIZE) {
                 this.prefs.window_size = Some(size);
-                this.last_resize = Some(Instant::now());
+                this.save_pending = Some(Instant::now());
             }
         })
         .detach();
@@ -651,7 +756,7 @@ impl Client {
             avatars: avatars::Avatars::new(),
             cues: cues::Player::new(),
             can_save,
-            last_resize: None,
+            save_pending: None,
             addr,
             bookmark_addr,
             bookmark_auto: false,
@@ -709,7 +814,7 @@ impl Client {
         }
     }
     fn persist(&mut self) {
-        self.last_resize = None;
+        self.save_pending = None;
         if self.can_save
             && let Err(e) = save(&beside("client.json"), &self.prefs)
         {
@@ -744,13 +849,30 @@ impl Client {
             .map_or(100, |l| l.playback.lock().unwrap().volume(id).percent())
     }
     fn change_volume(&mut self, id: Id, edit: impl FnOnce(&mut MemberVolume)) {
-        if id == self.id || self.world.user(id).is_none() {
+        let Some(user) = self.world.user(id).filter(|u| u.id != self.id) else {
             return;
+        };
+        let Some(link) = &self.link else { return };
+        let volume = link.playback.lock().unwrap().change_volume(id, edit);
+        if let Some(key) = self.prefs.volume_key(user) {
+            if volume == MemberVolume::default() {
+                self.prefs.member_volumes.remove(&key);
+            } else {
+                self.prefs.member_volumes.insert(key, volume);
+            }
+            self.save_pending = Some(Instant::now());
         }
-        if let Some(link) = &self.link
-            && link.playback.lock().unwrap().change_volume(id, edit) == 0
+    }
+    fn restore_volume(&self, user: &User) {
+        if user.id != self.id
+            && let Some(link) = &self.link
+            && let Some(key) = self.prefs.volume_key(user)
+            && let Some(volume) = self.prefs.member_volumes.get(&key)
         {
-            self.speaking.remove(&id);
+            link.playback
+                .lock()
+                .unwrap()
+                .change_volume(user.id, |v| *v = *volume);
         }
     }
     fn sync_sound(&mut self, status: bool) {
@@ -1272,6 +1394,13 @@ impl Client {
         self.unread.remove(&target);
         self.scroll.scroll_to_bottom();
     }
+    fn private_target(&mut self, id: Id) -> Option<Target> {
+        if let Some(chat) = self.private.iter().find(|c| c.peer == id) {
+            return Some(Target::Private(chat.key));
+        }
+        self.private.push(PrivateChat::new(self.world.user(id)?));
+        Some(Target::Private(id))
+    }
     fn chat_with(&mut self, id: Id, w: &mut Window, cx: &mut Ctx) {
         if self.panel == Some(Panel::Details) {
             self.close_panel(w);
@@ -1279,17 +1408,28 @@ impl Client {
         if id == self.id {
             return;
         }
-        if let Some(u) = self.world.user(id) {
-            if !self.private.iter().any(|(i, _)| *i == id) {
-                self.private.push((id, u.name.clone()))
-            }
-            self.switch(Target::Private(id), w, cx);
+        if let Some(target) = self.private_target(id) {
+            self.switch(target, w, cx);
             focus(&self.draft, w, cx);
         }
     }
     fn send_chat(&mut self, w: &mut Window, cx: &mut Ctx) {
         let text = self.draft.read(cx).value().trim().to_owned();
         if !text.is_empty() && self.id != 0 {
+            let to = match self.tab {
+                Target::Private(key) => {
+                    let Some(chat) = self
+                        .private
+                        .iter()
+                        .find(|c| c.key == key && self.world.user(c.peer).is_some())
+                    else {
+                        self.line(self.tab, String::new(), "对方已离线".into());
+                        return;
+                    };
+                    Target::Private(chat.peer)
+                }
+                tab => tab,
+            };
             if !sonora::valid_chat(&text) {
                 self.line(self.tab, String::new(), "消息须为单行，最多 1000 字".into());
             } else if self.outbox.pending.len() + self.outbox.unconfirmed.len() >= 64 {
@@ -1298,8 +1438,8 @@ impl Client {
                     String::new(),
                     "未确认的消息过多，请先复制保留或稍后再试".into(),
                 );
-            } else if self.send(Command::Chat(self.tab, text.clone())) {
-                self.outbox.pending.push_back((self.tab, text));
+            } else if self.send(Command::Chat(to, text.clone())) {
+                self.outbox.pending.push_back((to, text));
                 set(&self.draft, String::new(), w, cx);
             }
         }
@@ -1340,7 +1480,15 @@ impl Client {
             Event::Notice(s) => self.line(Target::Server, String::new(), s),
             Event::Error(s) if s.starts_with(sonora::CHAT_REJECTED) => {
                 if let Some((to, text)) = self.outbox.pending.pop_front() {
-                    if to == self.tab && self.draft.read(cx).value().is_empty() {
+                    let target = match to {
+                        Target::Private(peer) => self
+                            .private
+                            .iter()
+                            .find(|c| c.peer == peer)
+                            .map_or(to, |c| Target::Private(c.key)),
+                        _ => to,
+                    };
+                    if target == self.tab && self.draft.read(cx).value().is_empty() {
                         set(&self.draft, text, w, cx);
                     } else {
                         self.outbox.unconfirmed.push(text);
@@ -1382,12 +1530,9 @@ impl Client {
                 let mut target = to;
                 if let Target::Private(other) = to {
                     let i = if from == self.id { other } else { from };
-                    target = Target::Private(i);
-                    if !self.private.iter().any(|(u, _)| *u == i) {
-                        self.private.push((
-                            i,
-                            self.world.user(i).map_or(name.clone(), |u| u.name.clone()),
-                        ));
+                    target = self.private_target(i).unwrap_or(Target::Private(i));
+                    if from != self.id && !self.prefs.deaf {
+                        self.play_cue(Cue::PrivateMessage);
                     }
                 }
                 let entry = chat_log_line(&self.world, from, &name, to, &text);
@@ -1404,12 +1549,24 @@ impl Client {
                 self.line(target, name, text);
             }
             Event::Snapshot(state) => {
+                for user in &state.users {
+                    self.restore_volume(user);
+                }
                 self.avatars.dirty = true;
                 self.world = state;
                 self.snapshot_at = Instant::now();
                 self.sync_world(sonora::WAITING, w, cx);
             }
             Event::Delta(change) => {
+                if let Change::Joined(user) = &change {
+                    PrivateChat::rejoin(&mut self.private, user, &self.world);
+                    self.restore_volume(user);
+                }
+                if let Change::Address { id, .. } = &change
+                    && self.copied_ip.is_some_and(|(uid, _)| uid == *id)
+                {
+                    self.copied_ip = None;
+                }
                 if matches!(
                     change,
                     Change::Avatar { .. } | Change::Joined(_) | Change::Left(_)
@@ -1432,6 +1589,7 @@ impl Client {
                 };
                 let refresh = match &change {
                     Change::Avatar { .. }
+                    | Change::Address { .. }
                     | Change::Joined(_)
                     | Change::Status { .. }
                     | Change::RoomReordered { .. } => false,
@@ -1517,9 +1675,9 @@ impl Client {
             self.menu = None;
             self.selected = Pick::Server
         }
-        for (i, n) in &mut self.private {
-            if let Some(u) = self.world.user(*i) {
-                n.clone_from(&u.name)
+        for chat in &mut self.private {
+            if let Some(u) = self.world.user(chat.peer) {
+                chat.name.clone_from(&u.name)
             }
         }
         if let Some(me) = self.me()
@@ -1540,7 +1698,7 @@ impl Client {
         }
         self.poll_avatars(w, cx);
         if self
-            .last_resize
+            .save_pending
             .is_some_and(|at| at.elapsed() >= Duration::from_millis(400))
         {
             self.persist();
@@ -1664,12 +1822,10 @@ impl Client {
             && self.id != 0
         {
             let room = self.room();
-            let activity = link
-                .playback
-                .lock()
-                .unwrap()
-                .drain_activity()
-                .collect::<Vec<_>>();
+            let mut playback = link.playback.lock().unwrap();
+            playback.sync_listening(&link.commands);
+            let activity = playback.drain_activity().collect::<Vec<_>>();
+            drop(playback);
             for (id, (source, at)) in activity {
                 if room != 0
                     && source == room
@@ -1710,6 +1866,9 @@ fn startup_size(saved: Option<Size<Pixels>>, screen: Size<Pixels>) -> Size<Pixel
 
 fn main() {
     sonora::licenses::print_if_requested();
+    let Some(_instance) = native::single_instance() else {
+        return;
+    };
     std::panic::set_hook(Box::new(|info| {
         let _ = std::fs::write(beside("client-error.txt"), info.to_string());
     }));
@@ -1738,7 +1897,7 @@ fn main() {
                 w.on_window_should_close(cx, move |w, cx| {
                     client_ref
                         .update(cx, |this, cx| {
-                            if this.last_resize.is_some() {
+                            if this.save_pending.is_some() {
                                 this.persist();
                             }
                             if this.prefs.close_to_tray && !native::exiting() {
@@ -1771,9 +1930,68 @@ fn main() {
 }
 #[cfg(test)]
 mod tests {
+    fn member(id: sonora::Id, name: &str, identity: &str) -> super::User {
+        super::User {
+            id,
+            name: name.into(),
+            identity: identity.into(),
+            avatar: None,
+            room: 9,
+            ip: None,
+            muted: false,
+            deaf: false,
+            admin: false,
+        }
+    }
+
+    #[test]
+    fn private_tab_survives_renamed_reconnect_but_not_name_reuse() {
+        use super::{PrivateChat, State};
+        let mut world = State::default();
+        let original = member(7, "Bob", "one");
+        let mut tabs = vec![PrivateChat::new(&original)];
+        PrivateChat::rejoin(&mut tabs, &member(8, "Bob", "two"), &world);
+        assert_eq!(tabs[0].peer, 7);
+        world.users.push(original);
+        PrivateChat::rejoin(&mut tabs, &member(9, "Other", "one"), &world);
+        assert_eq!(tabs[0].peer, 7);
+        world.users.clear();
+        PrivateChat::rejoin(&mut tabs, &member(10, "Bobby", "one"), &world);
+        assert_eq!(
+            (tabs[0].key, tabs[0].peer, tabs[0].name.as_str()),
+            (7, 10, "Bobby")
+        );
+    }
+
+    #[test]
+    fn saved_volume_and_block_follow_identity_only_on_the_same_server() {
+        let mut p = Preferences::default();
+        p.pins.insert(p.address.clone(), "cert-one".into());
+        let key = p.volume_key(&member(7, "Bob", "one")).unwrap();
+        let mut v = super::MemberVolume::default();
+        v.set(237);
+        v.toggle_block();
+        p.member_volumes.insert(key, v);
+        let mut p: Preferences = serde_json::from_slice(&serde_json::to_vec(&p).unwrap()).unwrap();
+        let returning = member(11, "Bobby", "one");
+        let mut v = p.member_volumes[&p.volume_key(&returning).unwrap()];
+        assert_eq!(v.percent(), 0);
+        v.toggle_block();
+        assert_eq!(v.percent(), 237);
+        assert!(
+            !p.member_volumes
+                .contains_key(&p.volume_key(&member(7, "Bob", "two")).unwrap())
+        );
+        p.pins.insert(p.address.clone(), "cert-two".into());
+        assert!(
+            !p.member_volumes
+                .contains_key(&p.volume_key(&returning).unwrap())
+        );
+    }
+
     #[test]
     fn chat_log_preserves_original_recipient_and_plain_text_layout() {
-        use super::{State, Target, User, chat_log_line};
+        use super::{State, Target, chat_log_line};
         let mut state = State::default();
         state.rooms.push(sonora::Room {
             id: 9,
@@ -1784,17 +2002,7 @@ mod tests {
             bitrate: 64,
             locked: false,
         });
-        state.users.push(User {
-            id: 7,
-            name: "Bob".into(),
-            identity: "local".into(),
-            avatar: None,
-            room: 9,
-            ip: None,
-            muted: false,
-            deaf: false,
-            admin: false,
-        });
+        state.users.push(member(7, "Bob", "local"));
         let line = |to| chat_log_line(&state, 3, "Alice", to, "你好");
         assert_eq!(
             line(Target::Server),

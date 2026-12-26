@@ -59,7 +59,8 @@ impl Sound {
         }
     }
 }
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct MemberVolume {
     level: u16,
     blocked: bool,
@@ -74,6 +75,9 @@ impl Default for MemberVolume {
 }
 impl MemberVolume {
     pub(super) const MAX: u16 = 500;
+    pub(super) fn valid(&self) -> bool {
+        (1..=Self::MAX).contains(&self.level)
+    }
 
     pub(super) fn percent(self) -> u16 {
         if self.blocked { 0 } else { self.level }
@@ -101,6 +105,7 @@ pub(super) struct Controls {
     pub room: Id,
     pub playback: Arc<Mutex<Playback>>,
     pub device_errors: [Option<Arc<str>>; 2],
+    pub reopen_devices: bool,
     pub level: i32,
     pub capture_epoch: u64,
     pub changed_at: Option<Instant>,
@@ -175,13 +180,19 @@ pub(super) struct Playback {
     volumes: HashMap<Id, MemberVolume>,
     resume_after: HashMap<Id, Instant>,
     activity: HashMap<Id, (Id, Instant)>,
+    listening: bool,
+    listen_dirty: bool,
 }
 
 impl Playback {
     pub(super) fn volume(&self, id: Id) -> MemberVolume {
         self.volumes.get(&id).copied().unwrap_or_default()
     }
-    pub(super) fn change_volume(&mut self, id: Id, edit: impl FnOnce(&mut MemberVolume)) -> u16 {
+    pub(super) fn change_volume(
+        &mut self,
+        id: Id,
+        edit: impl FnOnce(&mut MemberVolume),
+    ) -> MemberVolume {
         let mut volume = self.volume(id);
         let silent = volume.percent() == 0;
         edit(&mut volume);
@@ -192,11 +203,31 @@ impl Playback {
         }
         if volume.percent() == 0 {
             self.mix.lock().unwrap().remove(&id);
-            self.activity.remove(&id);
         } else if silent {
             self.resume_after.insert(id, Instant::now());
         }
-        volume.percent()
+        self.listen_dirty |= silent != (volume.percent() == 0);
+        volume
+    }
+    fn listen(&mut self, enabled: bool) {
+        self.listen_dirty |= self.listening != enabled;
+        self.listening = enabled;
+    }
+    pub(super) fn sync_listening(&mut self, commands: &tokio::sync::mpsc::Sender<sonora::Command>) {
+        if !self.listen_dirty {
+            return;
+        }
+        let blocked = self
+            .volumes
+            .iter()
+            .filter_map(|(&id, v)| v.blocked.then_some(id))
+            .collect();
+        self.listen_dirty = commands
+            .try_send(sonora::Command::Listen {
+                enabled: self.listening,
+                blocked,
+            })
+            .is_err();
     }
     pub(super) fn forget(&mut self, id: Id) {
         self.volumes.remove(&id);
@@ -218,9 +249,9 @@ impl Playback {
         }
         true
     }
-    fn talking(&mut self, id: Id, room: Id, at: Instant) {
+    pub(super) fn talking(&mut self, id: Id, room: Id, at: Instant) {
         if let Some(last) = self.activity.get_mut(&id) {
-            // Packets may have been reordered for decoding.
+            // Activity is coalesced until the UI drains the latest timestamp.
             if last.1 < at {
                 *last = (room, at);
             }
@@ -293,6 +324,27 @@ pub(super) fn names(input: bool) -> Vec<String> {
         .chain(devices(input).unwrap_or_default().into_iter().map(|d| d.0))
         .collect()
 }
+#[derive(PartialEq)]
+pub(super) enum DeviceStatus {
+    Default(Option<String>),
+    Selected,
+    Missing,
+}
+pub(super) fn probe(input: bool, name: &str) -> DeviceStatus {
+    if name.is_empty() {
+        return DeviceStatus::Default(device(input, "").ok().and_then(|d| d.name().ok()));
+    }
+    // A failed enumeration is not evidence that the selected mic disappeared.
+    match devices(input) {
+        Ok(list) if !list.iter().any(|(n, _)| n == name) => DeviceStatus::Missing,
+        _ => DeviceStatus::Selected,
+    }
+}
+impl DeviceStatus {
+    pub(super) fn default_changed(&self, prior: &Self) -> bool {
+        matches!((self, prior), (Self::Default(a), Self::Default(b)) if a != b)
+    }
+}
 fn device(input: bool, name: &str) -> Result<cpal::Device> {
     if name.is_empty() {
         let host = cpal::default_host();
@@ -306,7 +358,7 @@ fn device(input: bool, name: &str) -> Result<cpal::Device> {
         .into_iter()
         .find(|(n, _)| n == name)
         .map(|(_, d)| d)
-        .context("所选设备已断开，请重新选择")
+        .context("所选设备已断开")
 }
 fn capture(
     tx: SyncSender<Captured>,
@@ -533,7 +585,7 @@ fn unpack(
     speaker.last = seq;
     speaker.time = Instant::now();
     enqueue(id, &decoded, VOICE_PLAYBACK_GAIN * member_gain, rate, mix);
-    (level(&decoded) > -60).then_some(id)
+    Some(id)
 }
 fn enqueue(id: Id, decoded: &Frame, gain: f32, rate: u32, mix: &Mixer) {
     let mut active = mix.lock().unwrap();
@@ -596,7 +648,7 @@ impl Drop for Test {
     }
 }
 
-// Reopen only the failed side. A missing named mic must never switch to another one.
+// Reopen only the failed side while the device remains available.
 struct DeviceStream<T> {
     active: Option<(T, Receiver<String>)>,
     retry: Option<Instant>,
@@ -655,7 +707,8 @@ pub(super) fn run(
     let shared_playback = controls.lock().unwrap().playback.clone();
     let mix = shared_playback.lock().unwrap().mix.clone();
     loop {
-        let current = controls.lock().unwrap();
+        let mut current = controls.lock().unwrap();
+        current.reopen_devices = false;
         if current.room == 0 && !current.testing {
             drop(current);
             if conn.is_none_or(|c| c.close_reason().is_some()) {
@@ -676,6 +729,8 @@ pub(super) fn run(
         let mut peers = HashMap::new();
         let mut packets = Vec::with_capacity(96);
         let mut hang = 0;
+        let mut last_activity = None;
+        let mut listening = false;
         loop {
             if conn.is_some_and(|c| c.close_reason().is_some()) {
                 return Ok(());
@@ -705,6 +760,7 @@ pub(super) fn run(
                 return Ok(());
             }
             if (live.room == 0 && !live.testing)
+                || live.reopen_devices
                 || s.sound.input != live.sound.input
                 || s.sound.output != live.sound.output
             {
@@ -726,6 +782,12 @@ pub(super) fn run(
             if reset_capture {
                 encoder.reset_state()?;
                 hang = 0;
+                last_activity = None;
+            }
+            let enabled = output.active.is_some() && !s.testing && s.room != 0;
+            if listening != enabled {
+                shared_playback.lock().unwrap().listen(enabled);
+                listening = enabled;
             }
             if reset_playback {
                 mix.lock().unwrap().clear();
@@ -763,12 +825,19 @@ pub(super) fn run(
                         && c.send_datagram(data.into()).is_ok()
                     {
                         seq = seq.wrapping_add(1);
-                        if db > -60 {
+                        let now = Instant::now();
+                        if db > -60
+                            && last_activity.is_none_or(|t: Instant| {
+                                now.duration_since(t) >= Duration::from_millis(100)
+                            })
+                        {
+                            // Activity is independent of the receiver's Opus stream.
+                            let _ = c.send_datagram(bytes::Bytes::copy_from_slice(
+                                &stamp.room.to_be_bytes(),
+                            ));
+                            last_activity = Some(now);
                             drop(live);
-                            shared_playback
-                                .lock()
-                                .unwrap()
-                                .talking(id, stamp.room, Instant::now());
+                            shared_playback.lock().unwrap().talking(id, stamp.room, now);
                         }
                     } else {
                         encoder.reset_state()?;
@@ -784,7 +853,7 @@ pub(super) fn run(
             let now = Instant::now();
             let mut waiting = None;
             packets.retain(|packet| {
-                let mut playback = shared_playback.lock().unwrap();
+                let playback = shared_playback.lock().unwrap();
                 if !playback.accept(packet, &mut peers) {
                     return false;
                 }
@@ -792,13 +861,12 @@ pub(super) fn run(
                     waiting = Some(packet.id);
                     return true;
                 }
-                if let Some(sender) = unpack(&packet.data, &s, rate, &mut peers, &playback) {
-                    playback.talking(sender, s.room, packet.received);
-                }
+                unpack(&packet.data, &s, rate, &mut peers, &playback);
                 false
             });
             peers.retain(|_, p| p.time.elapsed() < Duration::from_secs(8));
         }
+        shared_playback.lock().unwrap().listen(false);
     }
 }
 
@@ -910,6 +978,31 @@ mod tests {
         assert!(stream.active.is_some() && stream.retry.is_none() && stream.issue.is_none());
     }
     #[test]
+    fn listening_changes_survive_a_full_command_queue() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let mut p = Playback::default();
+        p.listen(true);
+        p.sync_listening(&tx);
+        p.change_volume(7, MemberVolume::toggle_block);
+        p.sync_listening(&tx);
+        assert!(
+            matches!(rx.try_recv(), Ok(sonora::Command::Listen { enabled: true, blocked }) if blocked.is_empty())
+        );
+        p.sync_listening(&tx);
+        assert!(
+            matches!(rx.try_recv(), Ok(sonora::Command::Listen { enabled: true, blocked }) if blocked == [7])
+        );
+        p.change_volume(7, MemberVolume::toggle_block);
+        p.listen(false);
+        p.sync_listening(&tx);
+        assert!(
+            matches!(rx.try_recv(), Ok(sonora::Command::Listen { enabled: false, blocked }) if blocked.is_empty())
+        );
+        p.sync_listening(&tx);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
     fn blocking_removes_only_that_member_and_discards_pre_resume_packets() {
         let mut p = Playback::default();
         let mut peers = HashMap::new();
@@ -943,10 +1036,9 @@ mod tests {
         let mut fresh = packet();
         fresh.received = p.resume_after[&7] + Duration::from_millis(1);
         assert!(p.accept(&fresh, &mut peers));
-        assert_eq!(
-            p.drain_activity().map(|(id, _)| id).collect::<Vec<_>>(),
-            vec![8]
-        );
+        let mut active = p.drain_activity().map(|(id, _)| id).collect::<Vec<_>>();
+        active.sort_unstable();
+        assert_eq!(active, [7, 8]);
         enqueue(7, &[0.3; N], 1., RATE, &p.mix);
         p.change_volume(7, |v| v.set(0));
         assert!(!p.mix.lock().unwrap().contains_key(&7));
@@ -1013,6 +1105,8 @@ mod tests {
     fn enumerate_playback_and_capture() {
         for input in [false, true] {
             let choices = names(input);
+            assert!(probe(input, "Sonora-absent-device-for-test") == DeviceStatus::Missing);
+            assert!(matches!(probe(input, ""), DeviceStatus::Default(Some(_))));
             println!(
                 "{} physical {} devices",
                 choices.len() - 1,
@@ -1020,6 +1114,7 @@ mod tests {
             );
             assert!(choices.len() > 1);
             assert!(choices[0].is_empty());
+            assert!(probe(input, &choices[1]) == DeviceStatus::Selected);
             let chosen = device(input, &choices[1]).unwrap();
             if input {
                 chosen.default_input_config().unwrap();

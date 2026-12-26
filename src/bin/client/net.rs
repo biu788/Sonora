@@ -326,13 +326,21 @@ async fn connect(
         let _ = timeout(Duration::from_millis(120), conn.closed()).await;
         Ok::<(), anyhow::Error>(())
     };
+    let playback = controls.lock().unwrap().playback.clone();
     let receive_voice = async {
         loop {
             let packet = match conn.read_datagram().await {
                 Ok(packet) => packet,
                 Err(e) => return Err(e.into()),
             };
-            if (13..=1012).contains(&packet.len()) {
+            if packet.len() == 8 {
+                let sender = Id::from_be_bytes(packet[..4].try_into().unwrap());
+                let room = Id::from_be_bytes(packet[4..].try_into().unwrap());
+                playback
+                    .lock()
+                    .unwrap()
+                    .talking(sender, room, std::time::Instant::now());
+            } else if (13..=1012).contains(&packet.len()) {
                 let _ = voice.try_send(audio::QueuedVoice::new(packet));
             }
         }

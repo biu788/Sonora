@@ -64,6 +64,7 @@ impl AssetSource for Icons {
                 "M9 5a3 3 0 0 1 6 0v6M9 9v3a3 3 0 0 0 5 2M5 11a7 7 0 0 0 11 6M19 11l-.4 2M12 18v4M9 22h6M2 2l20 20"
             }
             "phones" => "M3 15v-3a9 9 0 0 1 18 0v3M3 14h5v7H5q-2 0-2-2ZM21 14h-5v7h3q2 0 2-2Z",
+            "blocked" => "M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0ZM5 5l14 14",
             "deaf" => {
                 "M3 15v-3q0-3 2-5M9 3.5A9 9 0 0 1 21 12v4M3 14h5v7H5q-2 0-2-2ZM16 16v5h3M2 2l20 20"
             }
@@ -139,7 +140,7 @@ mod tests {
     fn toolbar_and_member_icons_match_their_visible_bounds() {
         for name in [
             "server", "logout", "mic", "mute", "phones", "deaf", "star", "bookmark", "gear",
-            "chat", "go", "edit",
+            "chat", "go", "edit", "blocked",
         ] {
             let svg = Icons.load(name).unwrap().unwrap();
             let tree = resvg::usvg::Tree::from_data(&svg, &Default::default()).unwrap();

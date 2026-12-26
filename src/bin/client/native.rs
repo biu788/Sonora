@@ -4,8 +4,11 @@ use std::{
     sync::atomic::{AtomicBool, AtomicI32, Ordering::SeqCst},
 };
 use windows_sys::Win32::{
-    Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+    Foundation::{
+        CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+    },
     Graphics::Gdi::ScreenToClient,
+    System::Threading::CreateMutexW,
     UI::{
         HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi},
         Input::KeyboardAndMouse::*,
@@ -15,6 +18,42 @@ use windows_sys::Win32::{
 };
 
 const TRAY: u32 = WM_APP + 0x431;
+const SHOW_CLIENT: u32 = WM_APP + 0x432;
+#[cfg(not(test))]
+const CLIENT_WINDOW: *const u16 = windows_sys::w!("Sonora.Client.MainWindow");
+#[cfg(test)]
+const CLIENT_WINDOW: *const u16 = windows_sys::w!("Sonora.Client.MainWindow.Test");
+
+pub(super) fn single_instance() -> Option<std::os::windows::io::OwnedHandle> {
+    use std::os::windows::io::FromRawHandle;
+    unsafe extern "system" fn activate(h: HWND, _: LPARAM) -> i32 {
+        unsafe {
+            if !GetPropW(h, CLIENT_WINDOW).is_null() {
+                PostMessageW(h, SHOW_CLIENT, 0, 0);
+                return 0;
+            }
+        }
+        1
+    }
+    unsafe {
+        #[cfg(not(test))]
+        let name = windows_sys::w!("Local\\Sonora.Client.SingleInstance");
+        #[cfg(test)]
+        let name = windows_sys::w!("Local\\Sonora.Client.SingleInstance.Test");
+        let handle = CreateMutexW(null(), 0, name);
+        if handle.is_null() {
+            let error = std::io::Error::last_os_error();
+            let _ = std::fs::write(sonora::beside("client-error.txt"), error.to_string());
+            return None;
+        }
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            CloseHandle(handle);
+            EnumWindows(Some(activate), 0);
+            return None;
+        }
+        Some(std::os::windows::io::OwnedHandle::from_raw_handle(handle))
+    }
+}
 const TRAY_RETRY: usize = TRAY as usize;
 static EXIT: AtomicBool = AtomicBool::new(false);
 // One GPUI window. Capture only the next key event delivered to this window.
@@ -125,6 +164,7 @@ fn attach(h: HWND) -> bool {
         if SetWindowSubclass(h, Some(callback), TRAY as usize, restart as usize) == 0 {
             return false;
         }
+        SetPropW(h, CLIENT_WINDOW, h);
     }
     // The notification icon belongs to the window for its entire lifetime.
     ensure_icon(h);
@@ -239,6 +279,10 @@ unsafe extern "system" fn callback(
             restore(h);
         }
         match msg {
+            SHOW_CLIENT => {
+                restore(h);
+                return 0;
+            }
             WM_NCHITTEST => {
                 let hit = DefSubclassProc(h, msg, wp, lp);
                 if matches!(hit as u32, HTCLIENT | HTTOP) {
@@ -316,6 +360,7 @@ unsafe extern "system" fn callback(
                 return 0;
             }
             WM_DESTROY => {
+                RemovePropW(h, CLIENT_WINDOW);
                 KillTimer(h, TRAY_RETRY);
                 icon(h, NIM_DELETE);
                 RemoveWindowSubclass(h, Some(callback), TRAY as usize);
@@ -447,6 +492,17 @@ mod tests {
             assert!(!h.is_null());
             let _window = TestWindow(h);
             assert!(attach(h));
+            let instance = single_instance().expect("first instance");
+            assert!(single_instance().is_none());
+            let mut wake = MSG::default();
+            assert_ne!(
+                PeekMessageW(&mut wake, h, SHOW_CLIENT, SHOW_CLIENT, PM_REMOVE),
+                0
+            );
+            DispatchMessageW(&wake);
+            assert_ne!(IsWindowVisible(h), 0);
+            drop(instance);
+            assert!(single_instance().is_some());
             // Exercise WM_NCHITTEST at negative screen coordinates. The native
             // caption must end before the window controls and the toolbar.
             use gpui::{Bounds, point, px, size};

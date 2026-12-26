@@ -16,6 +16,7 @@ pub(crate) enum Cue {
     Undeaf,
     Join,
     Leave,
+    PrivateMessage,
 }
 
 // Preserve only the listener's room and occupancy while applying a delta in place.
@@ -70,6 +71,7 @@ impl Cue {
             Self::Undeaf => return Self::soft_tap(rate, 330., 554.),
             Self::Join => &[(0, 154, 523.), (90, 180, 784.)],
             Self::Leave => &[(0, 154, 659.), (90, 180, 440.)],
+            Self::PrivateMessage => &[(0, 82, 880.), (66, 148, 1175.)],
         };
         let frames = |ms: usize| rate as usize * ms / 1000;
         let mut samples = VecDeque::new();
@@ -114,7 +116,16 @@ impl Player {
                 };
                 if output.as_ref().is_none_or(|(device, _, _)| device != &name) {
                     let mix = Mixer::default();
-                    match playback(mix.clone(), ui.clone(), &name) {
+                    let stream = playback(mix.clone(), ui.clone(), &name).or_else(|e| {
+                        if !name.is_empty()
+                            && super::probe(false, &name) == super::DeviceStatus::Missing
+                        {
+                            playback(mix.clone(), ui.clone(), "")
+                        } else {
+                            Err(e)
+                        }
+                    });
+                    match stream {
                         Ok(stream) => output = Some((name, stream, mix)),
                         Err(e) => {
                             let _ = ui.send(format!("提示音播放失败：{e}"));
@@ -211,6 +222,7 @@ mod tests {
                 Cue::Undeaf,
                 Cue::Join,
                 Cue::Leave,
+                Cue::PrivateMessage,
             ] {
                 let sound = cue.samples(rate);
                 let duration = sound.len() as f32 / rate as f32;

@@ -14,7 +14,7 @@ use std::{
 };
 
 pub const PORT: u16 = 2303;
-pub const PROTOCOL: u32 = 7;
+pub const PROTOCOL: u32 = 8;
 #[derive(Copy, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Language {
     #[default]
@@ -105,6 +105,10 @@ pub enum Change {
     },
     Joined(User),
     Left(Id),
+    Address {
+        id: Id,
+        ip: std::net::IpAddr,
+    },
     Status {
         id: Id,
         muted: bool,
@@ -200,6 +204,7 @@ impl State {
                     .context("未知成员")?;
                 self.users.remove(index);
             }
+            Change::Address { id, ip } => self.user_mut(id)?.ip = Some(ip),
             Change::Status { id, muted, deaf } => {
                 let u = self.user_mut(id)?;
                 (u.muted, u.deaf) = (muted, deaf);
@@ -280,6 +285,10 @@ pub enum Command {
     },
     Join(Id, String),
     Watch(Option<Id>),
+    Listen {
+        enabled: bool,
+        blocked: Vec<Id>,
+    },
     Status {
         muted: bool,
         deaf: bool,

@@ -11,14 +11,14 @@
 
 <p align="center">
   <a href="https://github.com/biu788/Sonora/releases/latest"><img src="https://img.shields.io/github/v/release/biu788/Sonora?label=release&color=526bea" alt="Latest release"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-108979" alt="MIT"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPLv3-108979" alt="AGPL-3.0-only"></a>
 </p>
 
 <p align="center"><a href="README.md">简体中文</a> · <strong>English</strong></p>
 
 <p align="center">
-  <a href="https://github.com/biu788/Sonora/releases/download/v0.8.1/Sonora.0.8.1.zip"><strong>Download client</strong></a> ·
-  <a href="https://github.com/biu788/Sonora/releases/download/v0.8.1/Sonora.Server.0.8.1.zip"><strong>Download server</strong></a> ·
+  <a href="https://github.com/biu788/Sonora/releases/download/v0.8.2/Sonora.0.8.2.zip"><strong>Download client</strong></a> ·
+  <a href="https://github.com/biu788/Sonora/releases/download/v0.8.2/Sonora.Server.0.8.2.zip"><strong>Download server</strong></a> ·
   <a href="docs/guide.md">Guide (Chinese)</a> ·
   <a href="https://github.com/biu788/Sonora/releases">Releases</a> ·
   <a href="https://github.com/biu788/Sonora/issues">Issues</a>
@@ -60,15 +60,15 @@ Data lives beside each executable. No database is required. The client closes to
 
 ## Build from source
 
-Use Windows x64, stable Rust with the MSVC toolchain, Visual Studio C++ Build Tools, a Windows SDK with `fxc.exe`, CMake, Ninja and PowerShell 7. The client requires Direct3D 11. Run these commands in a PowerShell 7 session with the x64 MSVC environment loaded.
+On Windows x64, install stable Rust (MSVC), Visual Studio C++ Build Tools, a Windows SDK with `fxc.exe`, CMake and Ninja. The client requires Direct3D 11. Open the **x64 Native Tools Command Prompt** for Visual Studio and run the following commands.
 
-```powershell
+```bat
 git clone https://github.com/biu788/Sonora.git
 cd Sonora
-./package.ps1
+cargo build --release --locked
 ```
 
-The script generates icons, runs tests, builds both applications and reads the version from `Cargo.toml` to create `Sonora 0.8.1.zip` and `Sonora Server 0.8.1.zip`. Each ZIP contains a single folder with one executable. For binaries only, run `cargo build --release --locked` and look in `target/release/`.
+Find `client.exe` and `server.exe` in `target/release/`. To create portable releases, run `cargo run --release --locked --example package` from the project root. The tool generates icons, runs tests, builds both applications, verifies the embedded notices and uses Windows’ built-in `tar.exe` to create `Sonora 0.8.2.zip` and `Sonora Server 0.8.2.zip`.
 
 ## Contributing
 
@@ -76,4 +76,4 @@ The script generates icons, runs tests, builds both applications and reads the v
 
 ## License
 
-[MIT](LICENSE) © 2026 [biu788](https://github.com/biu788). Third-party components retain their own licenses. Both release executables embed the notices. To read them in PowerShell, run `./Sonora.exe --licenses | more` or `& "./Sonora Server.exe" --licenses | more` from the respective folder.
+© 2026 [biu788](https://github.com/biu788). Sonora is licensed under the [GNU Affero General Public License, version 3 only](LICENSE) (`AGPL-3.0-only`). Third-party components retain their own licenses. [View the source for this release](https://github.com/biu788/Sonora/tree/v0.8.2). To read the embedded notices, run `Sonora.exe --licenses | more` or `"Sonora Server.exe" --licenses | more` in Command Prompt from the respective folder.

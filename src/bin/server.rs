@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use sonora::daily_log::{LogWriter, write_log};
 use sonora::*;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     net::IpAddr,
     path::PathBuf,
     sync::{Arc, Mutex},
@@ -250,7 +250,7 @@ async fn serve(listener: Endpoint, hub: Shared) {
         let edits = edits.clone();
         tokio::spawn(async move {
             if let Ok(Ok(conn)) = timeout(Duration::from_secs(8), incoming).await {
-                let _ = session(conn, hub, edits, slots, ip).await;
+                let _ = session(conn, hub, edits, slots).await;
             }
         });
     }
@@ -279,6 +279,8 @@ struct Peer {
     user: User,
     watch: Option<Id>,
     source: IpAddr,
+    listening: bool,
+    blocked: HashSet<Id>,
     connected: Instant,
     conn: Connection,
     tx: mpsc::Sender<Arc<Outbound>>,
@@ -286,7 +288,7 @@ struct Peer {
 impl Peer {
     fn visible_user(&self, admin: bool) -> User {
         User {
-            ip: admin.then_some(self.source),
+            ip: admin.then(|| self.conn.remote_address().ip().to_canonical()),
             ..self.user.clone()
         }
     }
@@ -346,8 +348,22 @@ impl Hub {
             p.enqueue(msg.clone())
         }
     }
-    fn network(&self) {
+    fn network(&mut self) {
+        // QUIC can migrate to a different network without another login.
+        let mut changes = Vec::new();
+        for (&id, peer) in &mut self.peers {
+            let ip = peer.conn.remote_address().ip().to_canonical();
+            if peer.source != ip {
+                peer.source = ip;
+                changes.push(Outbound::new(Event::Delta(Change::Address { id, ip })));
+            }
+        }
         for peer in self.peers.values() {
+            if peer.user.admin {
+                for change in &changes {
+                    peer.enqueue(change.clone());
+                }
+            }
             self.send_network(peer);
         }
     }
@@ -504,6 +520,8 @@ impl Hub {
             user,
             watch: None,
             source: ip,
+            listening: false,
+            blocked: HashSet::new(),
             conn,
             tx,
             connected: Instant::now(),
@@ -517,6 +535,7 @@ impl Hub {
     fn leave(&mut self, id: Id) {
         if let Some(peer) = self.peers.remove(&id) {
             for other in self.peers.values_mut() {
+                other.blocked.remove(&id);
                 if other.watch == Some(id) {
                     other.watch = None;
                 }
@@ -528,6 +547,16 @@ impl Hub {
     fn command(&mut self, id: Id, msg: Command) -> Result<()> {
         let me = &self.peers.get(&id).context("未连接")?.user;
         match msg {
+            Command::Listen { enabled, blocked } => {
+                ensure!(blocked.len() <= 256, "屏蔽列表过长");
+                let blocked = blocked
+                    .into_iter()
+                    .filter(|i| self.peers.contains_key(i))
+                    .collect();
+                let peer = self.peers.get_mut(&id).unwrap();
+                peer.listening = enabled;
+                peer.blocked = blocked;
+            }
             Command::Watch(target) => {
                 let watch = target.filter(|other| *other != id && self.peers.contains_key(other));
                 let peer = self.peers.get_mut(&id).unwrap();
@@ -565,7 +594,8 @@ impl Hub {
                     return Ok(());
                 }
                 if !me.admin {
-                    self.verify(self.peers[&id].source, Scope::Channel(room), &password)?;
+                    let ip = self.peers[&id].conn.remote_address().ip().to_canonical();
+                    self.verify(ip, Scope::Channel(room), &password)?;
                 }
                 self.move_user(id, room)?;
             }
@@ -759,8 +789,9 @@ impl Hub {
         Ok(())
     }
     fn voice(&self, id: Id, packet: &[u8]) {
-        // room + sequence + Opus. Reject stale audio after a move.
-        debug_assert!((9..=1008).contains(&packet.len()));
+        // Activity carries just the room ID. Both paths enforce the same sender rules.
+        let activity = packet.len() == 4;
+        debug_assert!(activity || (9..=1008).contains(&packet.len()));
         let Some(p) = self.peers.get(&id) else { return };
         let u = &p.user;
         if u.room == WAITING || u.muted || u.deaf || packet[..4] != u.room.to_be_bytes() {
@@ -768,7 +799,11 @@ impl Hub {
         }
         let frame = bytes::Bytes::from([&id.to_be_bytes()[..], packet].concat());
         for (&i, other) in &self.peers {
-            if id != i && u.room == other.user.room && !other.user.deaf {
+            if id != i
+                && u.room == other.user.room
+                && (activity
+                    || (other.listening && !other.user.deaf && !other.blocked.contains(&id)))
+            {
                 let _ = other.conn.send_datagram(frame.clone());
             }
         }
@@ -823,13 +858,7 @@ async fn dispatch(hub: &Shared, edits: &EditGate, id: Id, msg: Command) -> Resul
     }
 }
 
-async fn session(
-    conn: Connection,
-    hub: Shared,
-    edits: EditGate,
-    slots: Slots,
-    ip: IpAddr,
-) -> Result<()> {
+async fn session(conn: Connection, hub: Shared, edits: EditGate, slots: Slots) -> Result<()> {
     let (mut tx, mut rx, login) = timeout(Duration::from_secs(8), async {
         let (tx, mut rx) = conn.accept_bi().await?;
         let msg = recv::<Command>(&mut rx, 4096).await?;
@@ -839,6 +868,7 @@ async fn session(
     let (sender, mut events) = mpsc::channel(128);
     let result = {
         let _permit = edits.lock().await;
+        let ip = conn.remote_address().ip().to_canonical();
         hub.lock().unwrap().login(login, conn.clone(), sender, ip)
     };
     let id = match result {
@@ -915,6 +945,7 @@ async fn session(
     };
     let mut h = hub.lock().unwrap();
     if let Some(reason) = violation {
+        let ip = conn.remote_address().ip().to_canonical();
         h.log(&format!("异常断开 #{id} IP={ip} 原因={reason}"));
         conn.close(2u8.into(), reason.as_bytes());
     } else {
@@ -1202,6 +1233,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn migrated_ip_reaches_only_admins_without_relogin() -> Result<()> {
+        let (server, ep, addr) = endpoints()?;
+        let cfg = Config::default();
+        let admin = cfg.admin_key.clone();
+        let dir = beside(&format!("test-migration-{}", rand::random::<u64>()));
+        std::fs::create_dir(&dir)?;
+        let hub = Arc::new(Mutex::new(Hub::new(cfg, dir.join("server.json"))?));
+        let task = tokio::spawn(serve(server, hub.clone()));
+        let mut a = Bot::enter(&ep, addr, "Admin", &admin).await?;
+        let mut b = Bot::enter(&ep, addr, "Guest", "").await?;
+        a.state(|s| s.user(b.id).is_some()).await;
+        let ip: IpAddr = "127.0.0.2".parse()?;
+        let socket = std::net::UdpSocket::bind((ip, 0))?;
+        socket.set_nonblocking(true)?;
+        ep.rebind(socket)?;
+        b.command(Command::Chat(Target::Server, "move".into()))
+            .await;
+        assert_eq!(a.next_text().await, "move");
+        hub.lock().unwrap().network();
+        a.state(|s| s.user(b.id).unwrap().ip == Some(ip)).await;
+        b.until(|e| matches!(e, Event::Connections(_))).await;
+        assert!(b.world.users.iter().all(|user| user.ip.is_none()));
+        task.abort();
+        finish_logs(&hub);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn three_users_over_quic() -> Result<()> {
         let (server, ep, addr) = endpoints()?;
         let cfg = Config::default();
@@ -1262,6 +1322,21 @@ mod tests {
         .await;
         b.until(|e| matches!(e,Event::Error(s) if s.contains("先加入")))
             .await;
+        b.command(Command::Listen {
+            enabled: true,
+            blocked: vec![],
+        })
+        .await;
+        c.command(Command::Listen {
+            enabled: true,
+            blocked: vec![],
+        })
+        .await;
+        a.command(Command::Listen {
+            enabled: true,
+            blocked: vec![],
+        })
+        .await;
         a.speak(WAITING);
         assert!(
             timeout(Duration::from_millis(100), b.conn.read_datagram())
@@ -1337,6 +1412,33 @@ mod tests {
         let bytes = timeout(Duration::from_secs(2), b.conn.read_datagram()).await??;
         assert_eq!(bytes[..4], a.id.to_be_bytes());
         assert_eq!(bytes[8..], [0, 0, 0, 1, 0xf8, 0xff, 0xfe]);
+        for (enabled, blocked) in [(false, vec![]), (true, vec![a.id])] {
+            b.command(Command::Listen { enabled, blocked }).await;
+            b.command(Command::Watch(Some(a.id))).await;
+            b.until(|e| matches!(e, Event::Connections(ns) if ns.len() == 2))
+                .await;
+            a.speak(1);
+            a.conn
+                .send_datagram(bytes::Bytes::copy_from_slice(&1u32.to_be_bytes()))?;
+            let signal = timeout(Duration::from_secs(1), b.conn.read_datagram()).await??;
+            assert_eq!(
+                signal.as_ref(),
+                [a.id.to_be_bytes(), 1u32.to_be_bytes()].concat()
+            );
+            assert!(
+                timeout(Duration::from_millis(90), b.conn.read_datagram())
+                    .await
+                    .is_err()
+            );
+            b.command(Command::Watch(None)).await;
+            b.until(|e| matches!(e, Event::Connections(ns) if ns.len() == 1))
+                .await;
+        }
+        b.command(Command::Listen {
+            enabled: true,
+            blocked: vec![],
+        })
+        .await;
         assert!(
             timeout(Duration::from_millis(120), c.conn.read_datagram())
                 .await
@@ -1361,6 +1463,15 @@ mod tests {
         .await;
         a.speak(1);
         b.speak(1);
+        a.conn
+            .send_datagram(bytes::Bytes::copy_from_slice(&1u32.to_be_bytes()))?;
+        b.conn
+            .send_datagram(bytes::Bytes::copy_from_slice(&1u32.to_be_bytes()))?;
+        let signal = timeout(Duration::from_secs(1), b.conn.read_datagram()).await??;
+        assert_eq!(
+            signal.as_ref(),
+            [a.id.to_be_bytes(), 1u32.to_be_bytes()].concat()
+        );
         assert!(
             timeout(Duration::from_millis(120), b.conn.read_datagram())
                 .await
