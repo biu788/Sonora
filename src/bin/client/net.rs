@@ -8,13 +8,15 @@ use rustls::{
 };
 use sonora::*;
 use std::{
+    collections::VecDeque,
     sync::{Arc, Mutex, mpsc},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{sync::mpsc as queue, time::timeout};
 
 pub(super) enum Update {
     DeviceWarning(String),
+    Quality(Quality),
     Control(Event),
     Error(String),
     Joined { hash: String, id: Id, state: State },
@@ -230,6 +232,53 @@ fn initial_state(event: Event, id: Id, requested_admin: bool) -> Result<State> {
     Ok(state)
 }
 
+const LOSS_WINDOW: Duration = Duration::from_secs(30);
+
+#[derive(Default)]
+struct LossWindow {
+    samples: VecDeque<(Instant, u64, u64)>,
+}
+
+impl LossWindow {
+    fn sample(&mut self, now: Instant, path: &quinn::PathStats) -> Option<u16> {
+        // Quinn's lost_packets already excludes MTU probes, sent_packets does not.
+        let sent = path.sent_packets.saturating_sub(path.sent_plpmtud_probes);
+        let lost = path.lost_packets;
+        if self
+            .samples
+            .back()
+            .is_some_and(|&(_, s, l)| sent < s || lost < l)
+        {
+            self.samples.clear();
+        }
+        self.samples.push_back((now, sent, lost));
+        while self
+            .samples
+            .front()
+            .is_some_and(|&(at, _, _)| now.duration_since(at) > LOSS_WINDOW)
+        {
+            self.samples.pop_front();
+        }
+        let &(_, initial_sent, initial_lost) = self.samples.front()?;
+        let sent = sent - initial_sent;
+        if sent == 0 {
+            return None;
+        }
+        let lost = (lost - initial_lost).min(sent);
+        Some((1000.0 * lost as f64 / sent as f64).round() as u16)
+    }
+
+    fn report(&mut self, now: Instant, stats: &quinn::ConnectionStats) -> Quality {
+        // Until the first ACK, the path can still contain Quinn's initial RTT.
+        let path = &stats.path;
+        Quality {
+            ms: (stats.frame_rx.acks != 0 && !path.rtt.is_zero())
+                .then_some(path.rtt.as_millis() as u32),
+            loss_tenths: self.sample(now, path),
+        }
+    }
+}
+
 async fn connect(
     addr: String,
     pin: Option<String>,
@@ -315,10 +364,24 @@ async fn connect(
         }
     };
     let write = async {
-        while let Some(cmd) = input.recv().await {
-            if matches!(cmd, Command::Logout) {
-                break;
-            }
+        // The first tick establishes a fresh baseline for this connection.
+        let mut loss = LossWindow::default();
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            let cmd = tokio::select! {
+                request = input.recv() => match request {
+                    None | Some(Command::Logout) => break,
+                    Some(cmd) => cmd,
+                },
+                _ = tick.tick() => {
+                    let report = loss.report(Instant::now(), &conn.stats());
+                    if ui.send(Update::Quality(report)).is_err() {
+                        break;
+                    }
+                    Command::ReportQuality(report)
+                }
+            };
             send(&mut tx, &cmd).await?;
         }
         send(&mut tx, &Command::Logout).await?;
@@ -358,6 +421,107 @@ async fn connect(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn local_and_reported_quality_match_over_quic() -> Result<()> {
+        let cert = rcgen::generate_simple_self_signed(vec!["sonora.local".into()])?;
+        let tls = quinn::ServerConfig::with_single_cert(
+            vec![cert.cert.der().clone()],
+            rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()).into(),
+        )?;
+        let server = Endpoint::server(tls, "127.0.0.1:0".parse()?)?;
+        let login = Command::Login {
+            version: PROTOCOL,
+            nick: "Alice".into(),
+            identity: "a".repeat(32),
+            password: String::new(),
+            admin: String::new(),
+            muted: false,
+            deaf: false,
+        };
+        let link = start(
+            server.local_addr()?.to_string(),
+            None,
+            login,
+            Controls::default(),
+        );
+        timeout(Duration::from_secs(6), async {
+            let conn = server.accept().await.context("no client")?.await?;
+            let (mut tx, mut rx) = conn.accept_bi().await?;
+            assert!(matches!(
+                recv::<Command>(&mut rx, 4096).await?,
+                Command::Login { .. }
+            ));
+            send(&mut tx, &Event::Welcome(1)).await?;
+            send(&mut tx, &Event::Snapshot(waiting_state())).await?;
+            let mut received = Vec::new();
+            for _ in 0..2 {
+                let Command::ReportQuality(report) = recv::<Command>(&mut rx, 4096).await? else {
+                    anyhow::bail!("expected quality report");
+                };
+                received.push(report);
+            }
+            assert_eq!(received[0].loss_tenths, None);
+            assert!(received[1].ms.is_some() && received[1].loss_tenths.is_some());
+            let local = link
+                .events
+                .try_iter()
+                .filter_map(|update| match update {
+                    Update::Quality(q) => Some(q),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(local, received);
+            conn.close(0u8.into(), b"done");
+            Ok::<_, anyhow::Error>(())
+        })
+        .await?
+    }
+
+    #[test]
+    fn client_metrics_use_smoothed_rtt_and_weighted_uplink_deltas() {
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        let mut window = LossWindow::default();
+        let mut stats = quinn::ConnectionStats::default();
+        stats.path.rtt = Duration::from_millis(333);
+        stats.path.sent_packets = 1200;
+        stats.path.lost_packets = 75;
+        assert_eq!(window.report(at(0), &stats), Quality::default());
+        stats.frame_rx.acks = 1;
+        stats.path.rtt = Duration::from_micros(68090);
+        stats.path.sent_packets += 104;
+        stats.path.sent_plpmtud_probes += 4;
+        stats.path.lost_plpmtud_probes += 2;
+        stats.path.lost_packets += 3;
+        assert_eq!(
+            window.report(at(1), &stats),
+            Quality {
+                ms: Some(68),
+                loss_tenths: Some(30)
+            }
+        );
+        stats.path.sent_packets += 200;
+        assert_eq!(window.report(at(30), &stats).loss_tenths, Some(10));
+        assert_eq!(window.report(at(31), &stats).loss_tenths, Some(0));
+        assert_eq!(window.report(at(62), &stats).loss_tenths, None);
+    }
+
+    #[test]
+    fn probes_counter_resets_and_reconnects_do_not_create_loss_samples() {
+        let mut path = quinn::PathStats::default();
+        let now = Instant::now();
+        let mut window = LossWindow::default();
+        assert_eq!(window.sample(now, &path), None);
+        path.sent_packets = 4;
+        path.sent_plpmtud_probes = 4;
+        assert_eq!(window.sample(now, &path), None);
+        path.sent_packets += 1;
+        path.lost_packets = 2;
+        assert_eq!(window.sample(now, &path), Some(1000));
+        assert_eq!(LossWindow::default().sample(now, &path), None);
+        assert_eq!(window.sample(now, &quinn::PathStats::default()), None);
+    }
 
     #[test]
     fn only_our_channel_changes_route_audio() -> Result<()> {
@@ -403,8 +567,7 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn snapshot_rejects_invalid_rates_even_while_waiting() {
+    fn waiting_state() -> State {
         let mut state = State::default();
         state.users.push(User {
             avatar: None,
@@ -417,6 +580,12 @@ mod tests {
             deaf: false,
             admin: false,
         });
+        state
+    }
+
+    #[test]
+    fn snapshot_rejects_invalid_rates_even_while_waiting() {
+        let mut state = waiting_state();
         state.rooms.push(Room {
             id: 1,
             parent: None,

@@ -277,6 +277,7 @@ impl Outbound {
 
 struct Peer {
     user: User,
+    quality: Quality,
     watch: Option<Id>,
     source: IpAddr,
     listening: bool,
@@ -293,7 +294,11 @@ impl Peer {
         }
     }
     fn network(&self) -> Network {
-        Network::sample(&self.conn, self.user.id, self.connected.elapsed().as_secs())
+        Network {
+            id: self.user.id,
+            quality: self.quality,
+            seconds: self.connected.elapsed().as_secs(),
+        }
     }
     fn push(&self, msg: Event) {
         self.enqueue(Outbound::new(msg));
@@ -518,6 +523,7 @@ impl Hub {
         ));
         let peer = Peer {
             user,
+            quality: Quality::default(),
             watch: None,
             source: ip,
             listening: false,
@@ -547,6 +553,13 @@ impl Hub {
     fn command(&mut self, id: Id, msg: Command) -> Result<()> {
         let me = &self.peers.get(&id).context("未连接")?.user;
         match msg {
+            Command::ReportQuality(report) => {
+                ensure!(
+                    report.loss_tenths.is_none_or(|loss| loss <= 1000),
+                    "无效的丢包率"
+                );
+                self.peers.get_mut(&id).unwrap().quality = report;
+            }
             Command::Listen { enabled, blocked } => {
                 ensure!(blocked.len() <= 256, "屏蔽列表过长");
                 let blocked = blocked
@@ -902,6 +915,8 @@ async fn session(conn: Connection, hub: Shared, edits: EditGate, slots: Slots) -
     };
     let incoming = async {
         let mut control = ControlLimit::new(Instant::now());
+        // Periodic reports must not consume the user's command allowance.
+        let mut reports = limits::Bucket::new(3, 2, Instant::now());
         while let Ok(msg) = recv::<Command>(&mut rx, 8192).await {
             if matches!(msg, Command::Logout) {
                 break;
@@ -910,7 +925,9 @@ async fn session(conn: Connection, hub: Shared, edits: EditGate, slots: Slots) -
                 return Some("重复登录请求");
             }
             let chat = matches!(msg, Command::Chat(..));
-            if !control.allow(chat, Instant::now()) {
+            let now = Instant::now();
+            let periodic = matches!(msg, Command::ReportQuality(_)) && reports.take(now);
+            if !periodic && !control.allow(chat, now) {
                 return Some("控制消息频率超限");
             }
             if let Err(e) = dispatch(&hub, &edits, id, msg).await
@@ -1021,7 +1038,11 @@ mod tests {
                 Event::Connections(stats) => {
                     assert!((1..=2).contains(&stats.len()));
                     assert_eq!(stats[0].id, self.id);
-                    assert!(stats.iter().all(|n| n.loss.is_finite()));
+                    assert!(
+                        stats
+                            .iter()
+                            .all(|n| n.quality.loss_tenths.is_none_or(|v| v <= 1000))
+                    );
                 }
                 _ => {}
             }
@@ -1309,8 +1330,18 @@ mod tests {
         .await;
         b.state(|s| s.users.len() == 3 && s.users.iter().all(|u| u.ip.is_none()))
             .await;
+        let sample = Quality {
+            ms: Some(81),
+            loss_tenths: Some(17),
+        };
+        b.command(Command::ReportQuality(sample)).await;
+        b.command(Command::Watch(Some(a.id))).await;
+        b.until(|e| matches!(e, Event::Connections(ns) if ns.len() == 2 && ns[0].quality == sample && ns[1].quality == Quality::default())).await;
+        b.command(Command::Watch(None)).await;
+        b.until(|e| matches!(e, Event::Connections(ns) if ns.len() == 1))
+            .await;
         a.command(Command::Watch(Some(b.id))).await;
-        a.until(|e| matches!(e, Event::Connections(ns) if ns.len() == 2 && ns[1].id == b.id))
+        a.until(|e| matches!(e, Event::Connections(ns) if ns.len() == 2 && ns[1].id == b.id && ns[1].quality == sample))
             .await;
         a.command(Command::Watch(None)).await;
         a.until(|e| matches!(e, Event::Connections(ns) if ns.len() == 1))

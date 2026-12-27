@@ -274,6 +274,7 @@ fn translate(text: &str) -> &str {
         "所选设备已断开" => "Selected device disconnected",
         "成员音量无效" => "Invalid member volume",
         "屏蔽列表过长" => "Too many blocked members",
+        "无效的丢包率" => "Invalid packet loss rate",
         "不支持的录音格式" => "Unsupported input format",
         "不支持的播放格式" => "Unsupported output format",
         "设备已断开" => "Device disconnected",

@@ -1,4 +1,4 @@
-//! Run from the project root with cargo run --release --locked --example package.
+//! `cargo dist` prepares the next patch release. Run the example directly to rebuild.
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use std::{
@@ -44,7 +44,64 @@ fn cargo(subcommand: &str) -> Command {
     cmd
 }
 
-fn notices(packages: Vec<Package>) -> Result<String> {
+fn prepare_version(current: &str) -> Result<String> {
+    let Some(arg) = env::args().nth(1) else {
+        return Ok(current.into());
+    };
+    ensure!(arg == "--next", "Unexpected argument: {arg}");
+    let (series, patch) = current
+        .rsplit_once('.')
+        .context("Expected major.minor.patch")?;
+    let tags = String::from_utf8(output(Command::new("git").args([
+        "tag",
+        "--list",
+        &format!("v{series}.*"),
+    ]))?)?;
+    let latest = tags
+        .lines()
+        .filter_map(|tag| tag.rsplit_once('.')?.1.parse::<u32>().ok())
+        .max()
+        .context("Missing release tags for this series. Run git fetch --tags first.")?;
+    // Retry a failed build with the same version until it has a release tag.
+    if patch.parse::<u32>()? > latest {
+        return Ok(current.into());
+    }
+    let next = format!(
+        "{series}.{}",
+        latest.checked_add(1).context("Patch overflow")?
+    );
+    let mut edits = Vec::new();
+    for file in [
+        "Cargo.toml",
+        "Cargo.lock",
+        "README.md",
+        "README.en.md",
+        "docs/guide.md",
+    ] {
+        let text = fs::read_to_string(file)?;
+        let updated = match file {
+            "Cargo.toml" | "Cargo.lock" => {
+                // Dependencies can have the same version as Sonora.
+                let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+                let package = |v: &str| format!("name = \"sonora\"{newline}version = \"{v}\"");
+                text.replacen(&package(current), &package(&next), 1)
+            }
+            _ => text.replace(current, &next),
+        };
+        ensure!(
+            text != updated,
+            "Missing Sonora version {current} in {file}"
+        );
+        edits.push((file, updated));
+    }
+    for (file, text) in edits {
+        fs::write(file, text)?;
+    }
+    println!("Sonora {current} -> {next}");
+    Ok(next)
+}
+
+fn notices(packages: Vec<Package>, version: &str) -> Result<String> {
     // Only ship notices for runtime dependencies. Metadata gives the exact
     // source directory, including when Cargo uses a custom registry or vendor tree.
     let tree = String::from_utf8(output(
@@ -108,10 +165,10 @@ fn notices(packages: Vec<Package>) -> Result<String> {
     );
     let mut result = format!(
         "Sonora {} - Copyright (c) 2026 biu788\n{} - No warranty\nSource: {}/tree/v{}\n\n{}\nSonora - third-party packages and notices\n",
-        env!("CARGO_PKG_VERSION"),
+        version,
         env!("CARGO_PKG_LICENSE"),
         env!("CARGO_PKG_REPOSITORY"),
-        env!("CARGO_PKG_VERSION"),
+        version,
         include_str!("../LICENSE")
     );
     for entry in entries {
@@ -128,6 +185,7 @@ fn notices(packages: Vec<Package>) -> Result<String> {
 
 fn main() -> Result<()> {
     env::set_current_dir(env!("CARGO_MANIFEST_DIR"))?;
+    let version = prepare_version(env!("CARGO_PKG_VERSION"))?;
     run(cargo("run").args(["--release", "--example", "icons"]))?;
     let metadata: Metadata = serde_json::from_slice(&output(cargo("metadata").args([
         "--format-version",
@@ -135,7 +193,7 @@ fn main() -> Result<()> {
         "--filter-platform",
         "x86_64-pc-windows-msvc",
     ]))?)?;
-    let licenses = notices(metadata.packages)?;
+    let licenses = notices(metadata.packages, &version)?;
     fs::create_dir_all("target")?;
     fs::write("target/sonora-licenses.txt", &licenses)?;
     run(cargo("test")
@@ -158,7 +216,7 @@ fn main() -> Result<()> {
         fs::create_dir_all(portable.parent().unwrap())?;
         fs::copy(built, portable)?;
         // Explicitly name the executable so local configs, keys and logs never ship.
-        let archive = format!("{name} {}.zip", env!("CARGO_PKG_VERSION"));
+        let archive = format!("{name} {version}.zip");
         let temp = format!("{archive}.{}.zip", std::process::id());
         run(Command::new("tar.exe").args(["-a", "-cf", &temp, "-C", "portable", &entry]))?;
         ensure!(

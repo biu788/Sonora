@@ -17,8 +17,8 @@
 <p align="center"><strong>简体中文</strong> · <a href="README.en.md">English</a></p>
 
 <p align="center">
-  <a href="https://github.com/biu788/Sonora/releases/download/v0.8.2/Sonora.0.8.2.zip"><strong>下载客户端</strong></a> ·
-  <a href="https://github.com/biu788/Sonora/releases/download/v0.8.2/Sonora.Server.0.8.2.zip"><strong>下载服务端</strong></a> ·
+  <a href="https://github.com/biu788/Sonora/releases/download/v0.8.3/Sonora.0.8.3.zip"><strong>下载客户端</strong></a> ·
+  <a href="https://github.com/biu788/Sonora/releases/download/v0.8.3/Sonora.Server.0.8.3.zip"><strong>下载服务端</strong></a> ·
   <a href="docs/guide.md">使用手册</a> ·
   <a href="https://github.com/biu788/Sonora/releases">版本记录</a> ·
   <a href="https://github.com/biu788/Sonora/issues">反馈问题</a>
@@ -74,7 +74,9 @@ cd Sonora
 cargo build --release --locked
 ```
 
-生成的 `client.exe` 和 `server.exe` 位于 `target/release/`。需要制作便携包时，在项目根目录运行 `cargo run --release --locked --example package`。打包工具会生成图标、运行测试、编译并校验内嵌许可声明，再使用 Windows 自带的 `tar.exe` 生成 `Sonora 0.8.2.zip` 和 `Sonora Server 0.8.2.zip`。
+生成的 `client.exe` 和 `server.exe` 位于 `target/release/`。需要制作便携包时，在项目根目录运行 `cargo run --release --locked --example package`。打包工具会生成图标、运行测试、编译并校验内嵌许可声明，再使用 Windows 自带的 `tar.exe` 生成 `Sonora 0.8.3.zip` 和 `Sonora Server 0.8.3.zip`。
+
+准备下一个补丁版本时，先用 `git fetch --tags` 同步标签，再运行 `cargo dist`。它会根据当前系列的最新标签递增版本号，同步更新文档并打包。同一版本打标签前重复运行不会跳号。
 
 ## 反馈与贡献
 
@@ -84,4 +86,4 @@ cargo build --release --locked
 
 ## 许可证
 
-© 2026 [biu788](https://github.com/biu788)。Sonora 采用 [GNU Affero 通用公共许可证第 3 版](LICENSE)（`AGPL-3.0-only`）。第三方组件遵循各自的许可证。查看[本版本源码](https://github.com/biu788/Sonora/tree/v0.8.2)或[程序内嵌的许可声明](docs/guide.md#查看许可声明)。
+© 2026 [biu788](https://github.com/biu788)。Sonora 采用 [GNU Affero 通用公共许可证第 3 版](LICENSE)（`AGPL-3.0-only`）。第三方组件遵循各自的许可证。查看[本版本源码](https://github.com/biu788/Sonora/tree/v0.8.3)或[程序内嵌的许可声明](docs/guide.md#查看许可声明)。

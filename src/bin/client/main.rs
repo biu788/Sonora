@@ -520,6 +520,7 @@ struct Client {
     pending_join: Option<PendingJoin>,
     copied_ip: Option<(Id, Instant)>,
     members: HashMap<Id, sonora::Network>,
+    local_quality: sonora::Quality,
     watching: Option<Id>,
     sent_status: Option<(bool, bool)>,
     auto_pending: bool,
@@ -772,6 +773,7 @@ impl Client {
             pending_join: None,
             copied_ip: None,
             members: HashMap::new(),
+            local_quality: sonora::Quality::default(),
             watching: None,
             sent_status: None,
             auto_pending: auto_pending.is_some(),
@@ -972,6 +974,7 @@ impl Client {
         self.selected = Pick::Server;
         self.message = reason;
         self.members.clear();
+        self.local_quality = sonora::Quality::default();
         self.watching = None;
         self.tab = Target::Server;
         self.speaking.clear();
@@ -1741,6 +1744,7 @@ impl Client {
         let mut changed = self.panel == Some(Panel::Settings(SettingsTab::Voice));
         for event in batch {
             match event {
+                Update::Quality(report) => self.local_quality = report,
                 Update::Control(msg) => {
                     self.handle(msg, w, cx);
                     if self.link.is_none() {

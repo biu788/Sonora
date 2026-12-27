@@ -128,8 +128,53 @@ fn voice_modes() -> [(Mode, &'static str); 3] {
         (Mode::Open, tr("持续发言")),
     ]
 }
-fn format_network(stats: &sonora::Network) -> String {
-    format!("{} ms   ·   {} {:.1}%", stats.ms, tr("丢包"), stats.loss)
+fn quality_colors(quality: sonora::Quality) -> (u32, u32) {
+    let delay = match quality.ms {
+        Some(0..=50) => MINT,
+        Some(51..=100) => GOLD,
+        Some(_) => RED,
+        None => DIM,
+    };
+    let loss = match quality.loss_tenths {
+        Some(0..=9) => MINT,
+        Some(10..=29) => GOLD,
+        Some(_) => RED,
+        None => DIM,
+    };
+    (delay, loss)
+}
+
+fn quality_text(quality: sonora::Quality) -> (String, String) {
+    let delay = quality
+        .ms
+        .map_or_else(|| "—".into(), |ms| format!("{ms} ms"));
+    let loss = quality
+        .loss_tenths
+        .map_or_else(|| "—".into(), |n| format!("{}.{}%", n / 10, n % 10));
+    (delay, format!("{} {loss}", tr("丢包")))
+}
+
+fn network_label(quality: sonora::Quality, signal_gap: Option<Rems>) -> Div {
+    let (delay, loss) = quality_text(quality);
+    let (delay_color, loss_color) = quality_colors(quality);
+    let size = if signal_gap.is_some() { 12. } else { 14. };
+    let latency = match signal_gap {
+        Some(gap) => icon_label(
+            "signal",
+            px(15.),
+            delay_color,
+            gap,
+            delay,
+            size,
+            delay_color,
+        ),
+        None => aligned_label(delay, size, delay_color),
+    };
+    row()
+        .min_w_0()
+        .child(latency)
+        .child(aligned_label("   ·   ", size, SECOND))
+        .child(aligned_label(loss, size, loss_color))
 }
 fn format_uptime(secs: u64) -> String {
     let clock = format!(
@@ -622,27 +667,16 @@ impl Client {
                 )
             })
             .child(spacer())
-            .when_some(self.members.get(&self.id), |s, stats| {
-                s.child(
-                    icon_label(
-                        "signal",
-                        px(15.),
-                        MINT,
-                        icon_gap,
-                        format_network(stats),
-                        12.,
-                        SECOND,
+            .when(self.id != 0, |s| {
+                s.child(network_label(self.local_quality, Some(icon_gap)).flex_shrink_0())
+                    .child(
+                        div()
+                            .w(px(1.))
+                            .h(px(14.))
+                            .mx_2()
+                            .when(compact, Styled::mx_1)
+                            .bg(rgb(LINE)),
                     )
-                    .flex_shrink_0(),
-                )
-                .child(
-                    div()
-                        .w(px(1.))
-                        .h(px(14.))
-                        .mx_2()
-                        .when(compact, Styled::mx_1)
-                        .bg(rgb(LINE)),
-                )
             })
             .child(dot(c))
             .child(aligned_label(status, 12., c).flex_shrink_0())
@@ -1381,9 +1415,17 @@ impl Client {
                                 .child(pill(status, MINT))
                                 .when(volume == 0, |s| s.child(icon("blocked", 15., RED))),
                         )
+                        .child(info_row(tr("网络状态")).child(network_label(
+                            if me {
+                                self.local_quality
+                            } else {
+                                self.members.get(&id).map(|n| n.quality).unwrap_or_default()
+                            },
+                            None,
+                        )))
                         .when_some(self.members.get(&id), |s, n| {
                             let sec = n.seconds;
-                            s.child(info(tr("网络状态"), format_network(n))).child(info(
+                            s.child(info(
                                 tr("在线时长"),
                                 format!("{:02}:{:02}:{:02}", sec / 3600, sec / 60 % 60, sec % 60),
                             ))
@@ -3069,6 +3111,28 @@ impl Render for Client {
 mod tests {
     use super::TreeIndex;
     use sonora::{State, User};
+
+    #[test]
+    fn delay_and_loss_have_independent_thresholds_and_placeholders() {
+        use super::{DIM, GOLD, MINT, RED, quality_colors, quality_text};
+        use sonora::Quality;
+        let colors = |ms, loss_tenths| quality_colors(Quality { ms, loss_tenths });
+        assert_eq!(colors(Some(50), Some(30)), (MINT, RED));
+        assert_eq!(colors(Some(51), Some(9)), (GOLD, MINT));
+        assert_eq!(colors(Some(100), Some(10)), (GOLD, GOLD));
+        assert_eq!(colors(Some(101), Some(29)), (RED, GOLD));
+        assert_eq!(colors(None, Some(0)), (DIM, MINT));
+        assert_eq!(colors(Some(0), None), (MINT, DIM));
+        let missing = quality_text(Quality::default());
+        assert_eq!(missing.0, "—");
+        assert!(missing.1.ends_with(" —"));
+        let valid = quality_text(Quality {
+            ms: Some(0),
+            loss_tenths: Some(0),
+        });
+        assert_eq!(valid.0, "0 ms");
+        assert!(valid.1.ends_with(" 0.0%"));
+    }
 
     #[test]
     fn tree_keeps_sibling_and_member_order_after_moves() {

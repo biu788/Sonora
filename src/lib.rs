@@ -14,7 +14,7 @@ use std::{
 };
 
 pub const PORT: u16 = 2303;
-pub const PROTOCOL: u32 = 8;
+pub const PROTOCOL: u32 = 9;
 #[derive(Copy, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Language {
     #[default]
@@ -285,6 +285,7 @@ pub enum Command {
     },
     Join(Id, String),
     Watch(Option<Id>),
+    ReportQuality(Quality),
     Listen {
         enabled: bool,
         blocked: Vec<Id>,
@@ -313,26 +314,21 @@ pub enum Command {
     Kick(Id),
     Logout,
 }
+// Only the two client measurements go upstream. The server supplies the
+// connection ID and online duration when forwarding a member's report.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Quality {
+    pub ms: Option<u32>,
+    pub loss_tenths: Option<u16>,
+}
+
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Network {
     pub id: Id,
-    pub ms: u64,
-    pub loss: f32,
+    pub quality: Quality,
     pub seconds: u64,
-}
-impl Network {
-    pub fn sample(conn: &quinn::Connection, id: Id, seconds: u64) -> Self {
-        let path = conn.stats().path;
-        let sent = path.sent_packets.saturating_sub(path.sent_plpmtud_probes);
-        let loss = 100.0 * path.lost_packets.min(sent) as f32 / sent.max(1) as f32;
-        Self {
-            id,
-            ms: conn.rtt().as_millis() as u64,
-            loss,
-            seconds,
-        }
-    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

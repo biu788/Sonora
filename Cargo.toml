@@ -1,6 +1,6 @@
 [package]
 name = "sonora"
-version = "0.8.2"
+version = "0.8.3"
 authors = ["biu788"]
 edition = "2024"
 description = "Portable, self-hosted voice chat for Windows, built with Rust and GPUI"

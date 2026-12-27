@@ -17,8 +17,8 @@
 <p align="center"><a href="README.md">简体中文</a> · <strong>English</strong></p>
 
 <p align="center">
-  <a href="https://github.com/biu788/Sonora/releases/download/v0.8.2/Sonora.0.8.2.zip"><strong>Download client</strong></a> ·
-  <a href="https://github.com/biu788/Sonora/releases/download/v0.8.2/Sonora.Server.0.8.2.zip"><strong>Download server</strong></a> ·
+  <a href="https://github.com/biu788/Sonora/releases/download/v0.8.3/Sonora.0.8.3.zip"><strong>Download client</strong></a> ·
+  <a href="https://github.com/biu788/Sonora/releases/download/v0.8.3/Sonora.Server.0.8.3.zip"><strong>Download server</strong></a> ·
   <a href="docs/guide.md">Guide (Chinese)</a> ·
   <a href="https://github.com/biu788/Sonora/releases">Releases</a> ·
   <a href="https://github.com/biu788/Sonora/issues">Issues</a>
@@ -68,7 +68,9 @@ cd Sonora
 cargo build --release --locked
 ```
 
-Find `client.exe` and `server.exe` in `target/release/`. To create portable releases, run `cargo run --release --locked --example package` from the project root. The tool generates icons, runs tests, builds both applications, verifies the embedded notices and uses Windows’ built-in `tar.exe` to create `Sonora 0.8.2.zip` and `Sonora Server 0.8.2.zip`.
+Find `client.exe` and `server.exe` in `target/release/`. To create portable releases, run `cargo run --release --locked --example package` from the project root. The tool generates icons, runs tests, builds both applications, verifies the embedded notices and uses Windows’ built-in `tar.exe` to create `Sonora 0.8.3.zip` and `Sonora Server 0.8.3.zip`.
+
+To prepare the next patch release, run `git fetch --tags` followed by `cargo dist`. This updates the version and documentation using the latest tag in the current release series, then builds both ZIPs. Repeating the command before tagging the release keeps the same version.
 
 ## Contributing
 
@@ -76,4 +78,4 @@ Find `client.exe` and `server.exe` in `target/release/`. To create portable rele
 
 ## License
 
-© 2026 [biu788](https://github.com/biu788). Sonora is licensed under the [GNU Affero General Public License, version 3 only](LICENSE) (`AGPL-3.0-only`). Third-party components retain their own licenses. [View the source for this release](https://github.com/biu788/Sonora/tree/v0.8.2). To read the embedded notices, run `Sonora.exe --licenses | more` or `"Sonora Server.exe" --licenses | more` in Command Prompt from the respective folder.
+© 2026 [biu788](https://github.com/biu788). Sonora is licensed under the [GNU Affero General Public License, version 3 only](LICENSE) (`AGPL-3.0-only`). Third-party components retain their own licenses. [View the source for this release](https://github.com/biu788/Sonora/tree/v0.8.3). To read the embedded notices, run `Sonora.exe --licenses | more` or `"Sonora Server.exe" --licenses | more` in Command Prompt from the respective folder.
