@@ -5681,7 +5681,7 @@ dependencies = [
 
 [[package]]
 name = "sonora"
-version = "0.8.3"
+version = "0.8.4"
 dependencies = [
  "anyhow",
  "bytes",

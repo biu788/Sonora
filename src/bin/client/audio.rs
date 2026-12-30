@@ -2,6 +2,7 @@ pub(super) mod cues;
 
 use super::net::Update;
 use anyhow::{Context, Result};
+use bytes::Buf;
 use cpal::{
     FromSample, Sample, SampleFormat, SizedSample, Stream,
     traits::{DeviceTrait, HostTrait, StreamTrait},
@@ -45,6 +46,17 @@ impl Default for Sound {
     }
 }
 impl Sound {
+    pub(super) fn reset_missing_devices(&mut self, status: &[DeviceStatus; 2]) -> bool {
+        let mut changed = false;
+        for (name, device) in [&mut self.input, &mut self.output].into_iter().zip(status) {
+            if *device == DeviceStatus::Missing && !name.is_empty() {
+                name.clear();
+                changed = true;
+            }
+        }
+        changed
+    }
+
     pub(super) fn key_name(&self) -> String {
         super::native::key_name(self.binding)
     }
@@ -114,25 +126,57 @@ pub(super) struct Controls {
 impl Controls {
     // Record transitions at the source, including mute/unmute and A -> B -> A
     // that happen entirely between two audio worker iterations.
-    pub(super) fn change(&mut self, update: impl FnOnce(&mut Self)) {
-        let before = self.clone();
-        update(self);
-        if self.room != before.room
-            || self.muted != before.muted
-            || self.deaf != before.deaf
-            || self.testing != before.testing
-            || self.binding != before.binding
-            || self.sound != before.sound
-            || (self.sound.mode == Mode::Push && self.typing != before.typing)
-        {
-            self.capture_epoch = self.capture_epoch.wrapping_add(1);
-            self.changed_at = Some(Instant::now());
+    fn invalidate_capture(&mut self) {
+        self.capture_epoch = self.capture_epoch.wrapping_add(1);
+        self.changed_at = Some(Instant::now());
+    }
+
+    pub(super) fn set_status(&mut self, muted: bool, deaf: bool) {
+        if (self.muted, self.deaf) != (muted, deaf) {
+            (self.muted, self.deaf) = (muted, deaf);
+            self.invalidate_capture();
+        }
+    }
+
+    pub(super) fn set_testing(&mut self, testing: bool) {
+        if self.testing != testing {
+            self.testing = testing;
+            self.invalidate_capture();
+        }
+    }
+
+    pub(super) fn set_binding(&mut self, binding: bool) {
+        if self.binding != binding {
+            self.binding = binding;
+            self.invalidate_capture();
+        }
+    }
+
+    pub(super) fn set_typing(&mut self, typing: bool) {
+        if self.sound.mode == Mode::Push && self.typing != typing {
+            self.invalidate_capture();
+        }
+        self.typing = typing;
+    }
+
+    pub(super) fn set_sound(&mut self, sound: &Sound) {
+        if self.sound != *sound {
+            self.sound.clone_from(sound);
+            self.invalidate_capture();
+        }
+    }
+
+    pub(super) fn set_threshold(&mut self, threshold: i32) {
+        if self.sound.threshold != threshold {
+            self.sound.threshold = threshold;
+            self.invalidate_capture();
         }
     }
 
     pub(super) fn set_channel(&mut self, room: Id, bitrate: u16) {
         if self.room != room {
-            self.change(|s| s.room = room);
+            self.room = room;
+            self.invalidate_capture();
         }
         self.bitrate = bitrate;
     }
@@ -192,10 +236,14 @@ impl Playback {
         &mut self,
         id: Id,
         edit: impl FnOnce(&mut MemberVolume),
-    ) -> MemberVolume {
-        let mut volume = self.volume(id);
-        let silent = volume.percent() == 0;
+    ) -> Option<MemberVolume> {
+        let prior = self.volume(id);
+        let mut volume = prior;
         edit(&mut volume);
+        if prior == volume {
+            return None;
+        }
+        let silent = prior.percent() == 0;
         if volume == MemberVolume::default() {
             self.volumes.remove(&id);
         } else {
@@ -207,21 +255,22 @@ impl Playback {
             self.resume_after.insert(id, Instant::now());
         }
         self.listen_dirty |= silent != (volume.percent() == 0);
-        volume
+        Some(volume)
     }
     fn listen(&mut self, enabled: bool) {
         self.listen_dirty |= self.listening != enabled;
         self.listening = enabled;
     }
+    pub(super) fn blocked_ids(&self) -> impl Iterator<Item = Id> + '_ {
+        self.volumes
+            .iter()
+            .filter_map(|(&id, v)| v.blocked.then_some(id))
+    }
     pub(super) fn sync_listening(&mut self, commands: &tokio::sync::mpsc::Sender<sonora::Command>) {
         if !self.listen_dirty {
             return;
         }
-        let blocked = self
-            .volumes
-            .iter()
-            .filter_map(|(&id, v)| v.blocked.then_some(id))
-            .collect();
+        let blocked = self.blocked_ids().collect();
         self.listen_dirty = commands
             .try_send(sonora::Command::Listen {
                 enabled: self.listening,
@@ -235,19 +284,22 @@ impl Playback {
         self.mix.lock().unwrap().remove(&id);
         self.activity.remove(&id);
     }
-    fn accept(&self, packet: &QueuedVoice, peers: &mut HashMap<Id, Speaker>) -> bool {
+    fn gain_for(&self, packet: &QueuedVoice, peers: &mut HashMap<Id, Speaker>) -> Option<f32> {
         let id = packet.id;
-        if self.volume(id).percent() == 0 {
+        let percent = self.volume(id).percent();
+        if percent == 0 {
             peers.remove(&id);
-            return false;
+            return None;
         }
         if let Some(&since) = self.resume_after.get(&id) {
             if peers.get(&id).is_some_and(|p| p.time <= since) {
                 peers.remove(&id);
             }
-            return packet.received > since;
+            if packet.received <= since {
+                return None;
+            }
         }
-        true
+        Some(VOICE_PLAYBACK_GAIN * (percent as f32 / 100.))
     }
     pub(super) fn talking(&mut self, id: Id, room: Id, at: Instant) {
         if let Some(last) = self.activity.get_mut(&id) {
@@ -299,29 +351,27 @@ struct Captured {
     stamp: CaptureStamp,
 }
 
-fn devices(input: bool) -> Result<Vec<(String, cpal::Device)>> {
+fn devices(input: bool) -> Result<impl Iterator<Item = (String, cpal::Device)>> {
     let host = cpal::default_host();
     let list = if input {
-        host.input_devices()?.collect::<Vec<_>>()
+        host.input_devices()?
     } else {
-        host.output_devices()?.collect::<Vec<_>>()
+        host.output_devices()?
     };
-    let mut result = vec![];
     let mut counts = HashMap::new();
-    for dev in list {
-        let Ok(mut name) = dev.name() else { continue };
+    Ok(list.filter_map(move |dev| {
+        let mut name = dev.name().ok()?;
         let count = counts.entry(name.clone()).or_insert(0);
         *count += 1;
         if *count > 1 {
             name.push_str(&format!(" ({count})"))
         }
-        result.push((name, dev));
-    }
-    Ok(result)
+        Some((name, dev))
+    }))
 }
 pub(super) fn names(input: bool) -> Vec<String> {
     std::iter::once(String::new())
-        .chain(devices(input).unwrap_or_default().into_iter().map(|d| d.0))
+        .chain(devices(input).into_iter().flatten().map(|d| d.0))
         .collect()
 }
 #[derive(PartialEq)]
@@ -335,9 +385,10 @@ pub(super) fn probe(input: bool, name: &str) -> DeviceStatus {
         return DeviceStatus::Default(device(input, "").ok().and_then(|d| d.name().ok()));
     }
     // A failed enumeration is not evidence that the selected mic disappeared.
-    match devices(input) {
-        Ok(list) if !list.iter().any(|(n, _)| n == name) => DeviceStatus::Missing,
-        _ => DeviceStatus::Selected,
+    if devices(input).is_ok_and(|mut list| !list.any(|(n, _)| n == name)) {
+        DeviceStatus::Missing
+    } else {
+        DeviceStatus::Selected
     }
 }
 impl DeviceStatus {
@@ -355,11 +406,31 @@ fn device(input: bool, name: &str) -> Result<cpal::Device> {
         };
     }
     devices(input)?
-        .into_iter()
         .find(|(n, _)| n == name)
         .map(|(_, d)| d)
         .context("所选设备已断开")
 }
+fn resample_input(
+    samples: impl Iterator<Item = f32>,
+    rate: u32,
+    phase: &mut u32,
+    prev: &mut f32,
+    mut emit: impl FnMut(f32),
+) {
+    if rate == RATE {
+        samples.for_each(emit);
+        return;
+    }
+    for x in samples {
+        *phase += RATE;
+        while *phase >= rate {
+            *phase -= rate;
+            emit(x + (*prev - x) * (*phase as f32 / RATE as f32));
+        }
+        *prev = x;
+    }
+}
+
 fn capture(
     tx: SyncSender<Captured>,
     controls: Arc<Mutex<Controls>>,
@@ -406,24 +477,20 @@ fn capture(
                         (pos, phase, prev) = (0, 0, 0.);
                         previous = Some(stamp);
                     }
-                    for f in buf.chunks_exact(channels) {
-                        let x =
-                            f.iter().map(|x| f32::from_sample(*x)).sum::<f32>() / channels as f32;
-                        phase += RATE;
-                        while phase >= rate {
-                            phase -= rate;
-                            frame[pos] = x + (prev - x) * (phase as f32 / RATE as f32);
-                            pos += 1;
-                            if pos == N {
-                                let _ = tx.try_send(Captured {
-                                    samples: frame,
-                                    stamp,
-                                });
-                                pos = 0;
-                            }
+                    let mono = buf.chunks_exact(channels).map(|f| {
+                        f.iter().map(|x| f32::from_sample(*x)).sum::<f32>() / channels as f32
+                    });
+                    resample_input(mono, rate, &mut phase, &mut prev, |sample| {
+                        frame[pos] = sample;
+                        pos += 1;
+                        if pos == N {
+                            let _ = tx.try_send(Captured {
+                                samples: frame,
+                                stamp,
+                            });
+                            pos = 0;
                         }
-                        prev = x;
-                    }
+                    });
                 },
                 error,
                 None,
@@ -464,48 +531,89 @@ fn output<T: SizedSample + FromSample<f32>>(
     let channels = cfg.channels as usize;
     Ok(dev.build_output_stream(
         cfg,
-        move |out: &mut [T], _| {
-            let Ok(mut active) = mix.try_lock() else {
-                out.fill(T::from_sample(0.));
-                return;
-            };
-            for f in out.chunks_exact_mut(channels) {
-                let sum = active
-                    .values_mut()
-                    .filter_map(VecDeque::pop_front)
-                    .sum::<f32>();
-                f.fill(T::from_sample(sum.clamp(-1., 1.)));
-            }
-            active.retain(|_, q| !q.is_empty());
-        },
+        move |out: &mut [T], _| mix_output(out, channels, &mix),
         move |e| {
             let _ = ui.send(format!("播放设备异常：{e}"));
         },
         None,
     )?)
 }
+fn mix_output<T: SizedSample + FromSample<f32>>(out: &mut [T], channels: usize, mix: &Mixer) {
+    if let Ok(mut active) = mix.try_lock()
+        && !active.is_empty()
+    {
+        // Visit each queue once per block. Sum in the same order as before and
+        // clamp only after all speakers have contributed to a sample.
+        const BLOCK: usize = 512;
+        for block in out.chunks_mut(BLOCK * channels) {
+            // Match f32::sum's identity, including the tail of a drained queue.
+            let mut sums = [-0.0f32; BLOCK];
+            let frames = block.len() / channels;
+            for queue in active.values_mut() {
+                let count = frames.min(queue.len());
+                let mut dst = &mut sums[..count];
+                let (front, back) = queue.as_slices();
+                for part in [front, back] {
+                    let n = dst.len().min(part.len());
+                    for (sum, sample) in dst[..n].iter_mut().zip(&part[..n]) {
+                        *sum += sample;
+                    }
+                    dst = &mut dst[n..];
+                }
+                queue.drain(..count);
+            }
+            for (frame, sum) in block.chunks_exact_mut(channels).zip(&sums) {
+                frame.fill(T::from_sample(sum.clamp(-1., 1.)));
+            }
+        }
+        active.retain(|_, q| !q.is_empty());
+    } else {
+        out.fill(T::from_sample(0.));
+    }
+}
+
 struct Speaker {
     decoder: opus::Decoder,
     last: u32,
     time: Instant,
 }
 
-// The network task already checked the three-word header. Only hold packets
+// New speakers cannot expire before the oldest live decoder.
+fn expire_decoders(peers: &mut HashMap<Id, Speaker>, now: Instant) -> Instant {
+    const IDLE: Duration = Duration::from_secs(8);
+    let mut next = now + IDLE;
+    peers.retain(|_, p| {
+        let expiry = p.time + IDLE;
+        if expiry <= now {
+            return false;
+        }
+        next = next.min(expiry);
+        true
+    });
+    next
+}
+
+// Parse the header once before queueing for playback. Only hold packets
 // after a short gap, and only while playout has enough samples to keep going.
 pub(super) struct QueuedVoice {
     id: Id,
+    room: Id,
     seq: u32,
     received: Instant,
-    data: bytes::Bytes,
+    payload: bytes::Bytes,
 }
 impl QueuedVoice {
-    pub(super) fn new(data: bytes::Bytes) -> Self {
-        Self {
-            id: u32::from_be_bytes(data[..4].try_into().unwrap()),
-            seq: u32::from_be_bytes(data[8..12].try_into().unwrap()),
-            received: Instant::now(),
-            data,
+    pub(super) fn parse(mut data: bytes::Bytes) -> Option<Self> {
+        if !(13..=1012).contains(&data.len()) {
+            return None;
         }
+        Some(Self {
+            id: data.get_u32(),
+            room: data.get_u32(),
+            seq: data.get_u32(),
+            received: Instant::now(),
+            payload: data,
+        })
     }
     fn distance(&self, peers: &HashMap<Id, Speaker>) -> u32 {
         self.seq
@@ -523,39 +631,32 @@ impl QueuedVoice {
 }
 
 fn unpack(
-    frame: &[u8],
+    packet: &QueuedVoice,
     s: &Controls,
     rate: u32,
     peers: &mut HashMap<Id, Speaker>,
-    playback: &Playback,
-) -> Option<Id> {
-    let mix = &playback.mix;
-    if frame.len() < 13 || s.deaf {
+    mix: &Mixer,
+    gain: f32,
+) -> Option<()> {
+    use std::collections::hash_map::Entry;
+    let (id, seq) = (packet.id, packet.seq);
+    if s.deaf || packet.room == 0 || packet.room != s.room {
         return None;
     }
-    let word = |i| u32::from_be_bytes(frame[i..i + 4].try_into().unwrap());
-    let (id, room, seq) = (word(0), word(4), word(8));
-    if room == 0 || room != s.room {
-        return None;
-    }
-    let member_gain = playback.volume(id).percent() as f32 / 100.;
-    if member_gain == 0. {
-        return None;
-    }
-    if let std::collections::hash_map::Entry::Vacant(entry) = peers.entry(id) {
-        entry.insert(Speaker {
+    let speaker = match peers.entry(id) {
+        Entry::Occupied(entry) => entry.into_mut(),
+        Entry::Vacant(entry) => entry.insert(Speaker {
             decoder: opus::Decoder::new(RATE, opus::Channels::Mono).ok()?,
             last: seq.wrapping_sub(1),
             time: Instant::now(),
-        });
-    }
-    let speaker = peers.get_mut(&id)?;
+        }),
+    };
     let delta = seq.wrapping_sub(speaker.last);
     if delta == 0 || delta > i32::MAX as u32 {
         return None;
     }
     let mut decoded = [0.; N];
-    if speaker.decoder.get_nb_samples(&frame[12..]).ok()? != N {
+    if speaker.decoder.get_nb_samples(&packet.payload).ok()? != N {
         return None;
     }
     // Opus PLC for at most two missing 20 ms frames. Never manufacture
@@ -568,7 +669,7 @@ fn unpack(
                 .ok()?
                 == N
             {
-                enqueue(id, &decoded, VOICE_PLAYBACK_GAIN * member_gain, rate, mix);
+                enqueue(id, &decoded, gain, rate, mix);
             }
         }
     } else if delta > 1 {
@@ -576,7 +677,7 @@ fn unpack(
     }
     if speaker
         .decoder
-        .decode_float(&frame[12..], &mut decoded, false)
+        .decode_float(&packet.payload, &mut decoded, false)
         .ok()?
         != N
     {
@@ -584,8 +685,8 @@ fn unpack(
     }
     speaker.last = seq;
     speaker.time = Instant::now();
-    enqueue(id, &decoded, VOICE_PLAYBACK_GAIN * member_gain, rate, mix);
-    Some(id)
+    enqueue(id, &decoded, gain, rate, mix);
+    Some(())
 }
 fn enqueue(id: Id, decoded: &Frame, gain: f32, rate: u32, mix: &Mixer) {
     let mut active = mix.lock().unwrap();
@@ -596,6 +697,10 @@ fn enqueue(id: Id, decoded: &Frame, gain: f32, rate: u32, mix: &Mixer) {
     }
     if q.is_empty() {
         q.resize(n, 0.)
+    }
+    if rate == RATE {
+        q.extend(decoded.iter().map(|sample| sample * gain));
+        return;
     }
     for i in 0..n {
         let pos = i as f32 * N as f32 / n as f32;
@@ -610,13 +715,8 @@ fn level(frame: &Frame) -> i32 {
         .log10())
     .round() as i32
 }
-#[cfg(windows)]
 fn held(key: i32) -> bool {
     unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(key) < 0 }
-}
-#[cfg(not(windows))]
-fn held(_: i32) -> bool {
-    false
 }
 
 pub(super) struct Test {
@@ -634,8 +734,7 @@ impl Test {
         let (ui, events) = mpsc::channel();
         let state = controls.clone();
         std::thread::spawn(move || {
-            let (_, incoming) = mpsc::channel();
-            if let Err(e) = run(None, 0, &state, &incoming, &ui) {
+            if let Err(e) = run(None, &state, &ui) {
                 let _ = ui.send(Update::Error(format!("无法测试：{e:#}")));
             }
         });
@@ -644,7 +743,7 @@ impl Test {
 }
 impl Drop for Test {
     fn drop(&mut self) {
-        self.controls.lock().unwrap().change(|s| s.testing = false);
+        self.controls.lock().unwrap().set_testing(false);
     }
 }
 
@@ -663,6 +762,26 @@ impl<T> DeviceStream<T> {
             active: None,
             retry: None,
         }
+    }
+    fn sync_issue(&self, reported: &mut Option<Arc<str>>) {
+        if *reported != self.issue {
+            reported.clone_from(&self.issue);
+        }
+    }
+    // Monitoring writes directly to the mixer without a network speaker or packet.
+    fn poll_output(
+        &mut self,
+        ui: &Sender<Update>,
+        mix: &Mixer,
+        open: impl FnOnce(Sender<String>) -> Result<T>,
+    ) -> bool {
+        let was_open = self.active.is_some();
+        self.poll(ui, open);
+        let lost = was_open && self.active.is_none();
+        if lost {
+            mix.lock().unwrap().clear();
+        }
+        lost
     }
     fn poll(&mut self, ui: &Sender<Update>, open: impl FnOnce(Sender<String>) -> Result<T>) {
         if self.retry.is_some_and(|at| Instant::now() < at) {
@@ -691,16 +810,22 @@ impl<T> DeviceStream<T> {
         if self.issue.is_none() {
             let _ = ui.send(Update::DeviceWarning(message.clone()));
         }
-        self.issue = Some(message.into());
+        if self.issue.as_deref() != Some(&message) {
+            self.issue = Some(message.into());
+        }
         self.retry = Some(Instant::now() + Duration::from_secs(2));
     }
 }
 
+pub(super) struct VoiceLink {
+    pub conn: quinn::Connection,
+    pub id: Id,
+    pub incoming: Receiver<QueuedVoice>,
+}
+
 pub(super) fn run(
-    conn: Option<&quinn::Connection>,
-    id: Id,
+    voice: Option<&VoiceLink>,
     controls: &Arc<Mutex<Controls>>,
-    incoming: &Receiver<QueuedVoice>,
     ui: &Sender<Update>,
 ) -> Result<()> {
     let mut seq = 0u32;
@@ -711,10 +836,11 @@ pub(super) fn run(
         current.reopen_devices = false;
         if current.room == 0 && !current.testing {
             drop(current);
-            if conn.is_none_or(|c| c.close_reason().is_some()) {
+            let Some(link) = voice else { return Ok(()) };
+            if link.conn.close_reason().is_some() {
                 return Ok(());
             }
-            for _ in incoming.try_iter().take(96) {}
+            for _ in link.incoming.try_iter().take(96) {}
             std::thread::sleep(Duration::from_millis(30));
             continue;
         }
@@ -723,40 +849,47 @@ pub(super) fn run(
         mix.lock().unwrap().clear();
         let mut input = DeviceStream::new("麦克风");
         let mut output = DeviceStream::new("播放设备");
-        let mut encoder = opus::Encoder::new(RATE, opus::Channels::Mono, opus::Application::Voip)?;
-        let mut bitrate = sonora::DEFAULT_BITRATE;
-        encoder.set_bitrate(opus::Bitrate::Bits(i32::from(bitrate) * 1000))?;
+        let mut network = if let Some(link) = voice {
+            let encoder = opus::Encoder::new(RATE, opus::Channels::Mono, opus::Application::Voip)?;
+            Some((link, encoder, Vec::with_capacity(96)))
+        } else {
+            None
+        };
+        // No channel bitrate is applied until the first live settings snapshot.
+        let mut bitrate = 0;
         let mut peers = HashMap::new();
-        let mut packets = Vec::with_capacity(96);
+        let mut next_cleanup = Instant::now();
         let mut hang = 0;
         let mut last_activity = None;
         let mut listening = false;
         loop {
-            if conn.is_some_and(|c| c.close_reason().is_some()) {
+            if voice.is_some_and(|link| link.conn.close_reason().is_some()) {
                 return Ok(());
             }
             input.poll(ui, |errors| {
                 let (tx, rx) = mpsc::sync_channel(3);
                 Ok((capture(tx, controls.clone(), errors, &s.sound.input)?, rx))
             });
-            output.poll(ui, |errors| playback(mix.clone(), errors, &s.sound.output));
+            let lost_output = output.poll_output(ui, &mix, |errors| {
+                playback(mix.clone(), errors, &s.sound.output)
+            });
             let rate = output.active.as_ref().map_or(RATE, |((_, r), _)| *r);
-            if output.active.is_none() && (!peers.is_empty() || !packets.is_empty()) {
-                packets.clear();
-                peers.clear();
-                mix.lock().unwrap().clear();
-            }
             let frame = if let Some(((_, mic), _)) = &input.active {
                 mic.recv_timeout(Duration::from_millis(5)).ok()
             } else {
-                controls.lock().unwrap().level = -90;
                 std::thread::sleep(Duration::from_millis(5));
                 None
             };
-            // Bitrate can change independently of capture settings.
+            // Measure outside the lock, then publish only a current frame's level.
+            let frame = frame.as_ref().map(|f| (f, level(&f.samples)));
             let mut live = controls.lock().unwrap();
-            live.device_errors = [input.issue.clone(), output.issue.clone()];
-            if conn.is_none() && !live.testing {
+            let frame = frame.filter(|(f, _)| f.stamp.matches(&live));
+            if let Some((_, db)) = frame {
+                live.level = db;
+            } else if input.active.is_none() {
+                live.level = -90;
+            }
+            if voice.is_none() && !live.testing {
                 return Ok(());
             }
             if (live.room == 0 && !live.testing)
@@ -768,6 +901,8 @@ pub(super) fn run(
                 live.device_errors = Default::default();
                 break;
             }
+            input.sync_issue(&mut live.device_errors[0]);
+            output.sync_issue(&mut live.device_errors[1]);
             let reset_capture = s.capture_epoch != live.capture_epoch;
             let reset_playback = s.reset_playback_for(&live);
             if reset_capture {
@@ -775,6 +910,23 @@ pub(super) fn run(
             }
             let requested = live.bitrate;
             drop(live);
+            if reset_playback {
+                mix.lock().unwrap().clear();
+            }
+            if s.testing
+                && output.active.is_some()
+                && let Some((frame, _)) = frame
+            {
+                enqueue(0, &frame.samples, 1., rate, &mix);
+            }
+            // Offline monitoring ends here. Online tests still drain incoming voice.
+            let Some((link, encoder, packets)) = &mut network else {
+                continue;
+            };
+            if reset_playback || lost_output {
+                peers.clear();
+                packets.clear();
+            }
             if bitrate != requested && sonora::BITRATES.contains(&requested) {
                 encoder.set_bitrate(opus::Bitrate::Bits(i32::from(requested) * 1000))?;
                 bitrate = requested;
@@ -789,21 +941,8 @@ pub(super) fn run(
                 shared_playback.lock().unwrap().listen(enabled);
                 listening = enabled;
             }
-            if reset_playback {
-                mix.lock().unwrap().clear();
-                peers.clear();
-                packets.clear();
-            }
-            if let Some(Captured {
-                samples: buf,
-                stamp,
-            }) = frame.filter(|f| f.stamp.matches(&s))
-            {
-                let db = level(&buf);
-                controls.lock().unwrap().level = db;
-                if s.testing && output.active.is_some() {
-                    enqueue(0, &buf, 1., rate, &mix);
-                }
+            if let Some((frame, db)) = frame {
+                let stamp = frame.stamp;
                 if !stamp.allowed {
                     hang = 0;
                 } else if db >= s.sound.threshold {
@@ -815,15 +954,13 @@ pub(super) fn run(
                     let mut data = vec![0; 1008];
                     data[..4].copy_from_slice(&stamp.room.to_be_bytes());
                     data[4..8].copy_from_slice(&seq.to_be_bytes());
-                    let len = encoder.encode_float(&buf, &mut data[8..])?;
+                    let len = encoder.encode_float(&frame.samples, &mut data[8..])?;
                     data.truncate(len + 8);
                     // Encoding can race a mute or a move. Serialize the final permission
                     // check and the nonblocking enqueue with control changes.
                     let live = controls.lock().unwrap();
-                    if let Some(c) = conn
-                        && stamp.may_send(&live)
-                        && c.send_datagram(data.into()).is_ok()
-                    {
+                    let c = &link.conn;
+                    if stamp.may_send(&live) && c.send_datagram(data.into()).is_ok() {
                         seq = seq.wrapping_add(1);
                         let now = Instant::now();
                         if db > -60
@@ -837,7 +974,10 @@ pub(super) fn run(
                             ));
                             last_activity = Some(now);
                             drop(live);
-                            shared_playback.lock().unwrap().talking(id, stamp.room, now);
+                            shared_playback
+                                .lock()
+                                .unwrap()
+                                .talking(link.id, stamp.room, now);
                         }
                     } else {
                         encoder.reset_state()?;
@@ -845,26 +985,28 @@ pub(super) fn run(
                 }
             }
             if s.testing || s.deaf || output.active.is_none() {
-                for _ in incoming.try_iter().take(96) {}
+                for _ in link.incoming.try_iter().take(96) {}
                 continue;
             }
-            packets.extend(incoming.try_iter().take(96 - packets.len()));
+            packets.extend(link.incoming.try_iter().take(96 - packets.len()));
             packets.sort_unstable_by_key(|p| (p.id, p.distance(&peers)));
             let now = Instant::now();
             let mut waiting = None;
             packets.retain(|packet| {
                 let playback = shared_playback.lock().unwrap();
-                if !playback.accept(packet, &mut peers) {
+                let Some(gain) = playback.gain_for(packet, &mut peers) else {
                     return false;
-                }
+                };
                 if waiting == Some(packet.id) || packet.wait(&peers, &mix, rate, now) {
                     waiting = Some(packet.id);
                     return true;
                 }
-                unpack(&packet.data, &s, rate, &mut peers, &playback);
+                unpack(packet, &s, rate, &mut peers, &mix, gain);
                 false
             });
-            peers.retain(|_, p| p.time.elapsed() < Duration::from_secs(8));
+            if !peers.is_empty() && now >= next_cleanup {
+                next_cleanup = expire_decoders(&mut peers, now);
+            }
         }
         shared_playback.lock().unwrap().listen(false);
     }
@@ -873,6 +1015,120 @@ pub(super) fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn play_packet(
+        packet: &QueuedVoice,
+        s: &Controls,
+        rate: u32,
+        peers: &mut HashMap<Id, Speaker>,
+        playback: &Playback,
+    ) -> Option<()> {
+        let gain = playback.gain_for(packet, peers)?;
+        unpack(packet, s, rate, peers, &playback.mix, gain)
+    }
+
+    #[test]
+    fn block_mixer_handles_wrap_clipping_short_tails_and_leftovers() {
+        let mix = Mixer::default();
+        let mut long: VecDeque<_> = (0..1200)
+            .map(|i| if i % 2 == 0 { -0.75 } else { 0.75 })
+            .collect();
+        long.rotate_left(991);
+        {
+            let mut queues = mix.lock().unwrap();
+            queues.insert(1, long);
+            queues.insert(2, VecDeque::from(vec![0.5; 513]));
+            queues.insert(3, VecDeque::from(vec![-0.5; 2]));
+        }
+        let mut out = [0f32; 2 * 1027];
+        mix_output(&mut out, 2, &mix);
+        for (i, frame) in out.as_chunks::<2>().0.iter().enumerate() {
+            let mut sum: f32 = if i % 2 == 0 { 0.75 } else { -0.75 };
+            if (2..513).contains(&i) {
+                sum += 0.5;
+            }
+            assert_eq!(*frame, [sum.clamp(-1., 1.); 2]);
+        }
+        let queues = mix.lock().unwrap();
+        assert_eq!(queues.len(), 1);
+        assert_eq!(queues[&1].len(), 173);
+        assert_eq!(queues[&1][0], -0.75);
+    }
+
+    #[test]
+    fn mixer_fills_silence_when_idle_or_busy_and_drains_stereo() {
+        let mix = Mixer::default();
+        let mut out = [0u16; 4];
+        mix_output(&mut out, 2, &mix);
+        assert_eq!(out, [32768; 4]);
+        let mut samples = [1f32; 4];
+        let mut queues = mix.lock().unwrap();
+        queues.insert(1, VecDeque::from([0.25, -0.5]));
+        mix_output(&mut samples, 2, &mix);
+        assert_eq!(samples, [0.; 4]);
+        drop(queues);
+        mix_output(&mut samples, 2, &mix);
+        assert_eq!(samples, [0.25, 0.25, -0.5, -0.5]);
+        assert!(mix.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn decoder_cleanup_tracks_the_earliest_expiry_after_activity() {
+        let start = Instant::now();
+        let mut peers = HashMap::new();
+        for id in [1, 2] {
+            peers.insert(
+                id,
+                Speaker {
+                    decoder: opus::Decoder::new(RATE, opus::Channels::Mono).unwrap(),
+                    last: 1,
+                    time: start,
+                },
+            );
+        }
+        let next = expire_decoders(&mut peers, start);
+        assert_eq!(next, start + Duration::from_secs(8));
+        peers.get_mut(&2).unwrap().time += Duration::from_secs(3);
+        let later = expire_decoders(&mut peers, next);
+        assert_eq!(later, next + Duration::from_secs(3));
+        assert!(peers.contains_key(&2) && !peers.contains_key(&1));
+        expire_decoders(&mut peers, later);
+        assert!(peers.is_empty());
+    }
+
+    #[test]
+    fn volume_edits_only_report_effective_changes() {
+        let mut p = Playback::default();
+        assert!(p.change_volume(7, |v| v.set(100)).is_none());
+        let next = p.change_volume(7, |v| v.set(v.percent() + 1)).unwrap();
+        assert_eq!(next.percent(), 101);
+        p.change_volume(7, |v| v.set(MemberVolume::MAX));
+        assert!(p.change_volume(7, |v| v.set(v.percent() + 1)).is_none());
+        assert!(!p.listen_dirty);
+    }
+
+    #[test]
+    fn input_resampling_handles_native_rate_and_split_buffers() {
+        for (rate, count) in [(RATE, 960), (44100, 882), (96000, 1920)] {
+            let samples: Vec<_> = (0..count).map(|i| i as f32 / count as f32).collect();
+            let render = |chunk| {
+                let (mut phase, mut prev) = (0, 0.);
+                let mut result = Vec::new();
+                for part in samples.chunks(chunk) {
+                    resample_input(part.iter().copied(), rate, &mut phase, &mut prev, |x| {
+                        result.push(x)
+                    });
+                }
+                result
+            };
+            let output = render(37);
+            assert_eq!(output.len(), N);
+            assert_eq!(output, render(count));
+            if rate == RATE {
+                assert_eq!(output, samples);
+            }
+        }
+    }
+
     fn open_mic() -> Controls {
         Controls {
             sound: Sound {
@@ -887,7 +1143,7 @@ mod tests {
     fn playback_resets_once_on_deafen_and_when_changing_sources() {
         let mut s = open_mic();
         let mut next = s.clone();
-        next.change(|c| c.deaf = true);
+        next.set_status(false, true);
         assert!(s.reset_playback_for(&next));
         s = next.clone();
         assert!(!s.reset_playback_for(&next));
@@ -896,7 +1152,7 @@ mod tests {
         next.set_channel(2, 192);
         assert!(s.reset_playback_for(&next));
         s = next.clone();
-        next.change(|c| c.testing = true);
+        next.set_testing(true);
         assert!(s.reset_playback_for(&next));
         assert!(next.reset_playback_for(&s));
         assert!(!next.reset_playback_for(&next));
@@ -920,21 +1176,42 @@ mod tests {
         assert!(!stamp(&s).may_send(&s));
     }
     #[test]
+    fn only_effective_capture_changes_invalidate_queued_frames() {
+        let mut s = open_mic();
+        let initial = stamp(&s);
+        s.set_status(false, false);
+        s.set_binding(false);
+        s.set_testing(false);
+        s.set_typing(true);
+        s.set_threshold(s.sound.threshold);
+        s.set_sound(&s.sound.clone());
+        assert!(initial.matches(&s));
+        s.set_threshold(-35);
+        assert!(!initial.matches(&s));
+        let updated = stamp(&s);
+        s.set_sound(&Sound::default());
+        assert!(!updated.matches(&s));
+        let typed = stamp(&s);
+        s.set_typing(false);
+        assert!(!typed.matches(&s));
+    }
+
+    #[test]
     fn mute_test_and_deafen_invalidate_partial_and_queued_frames() {
         let transitions: [fn(&mut Controls); 4] = [
-            |s| s.muted = !s.muted,
-            |s| s.deaf = !s.deaf,
-            |s| s.testing = !s.testing,
-            |s| s.binding = !s.binding,
+            |s| s.set_status(!s.muted, s.deaf),
+            |s| s.set_status(s.muted, !s.deaf),
+            |s| s.set_testing(!s.testing),
+            |s| s.set_binding(!s.binding),
         ];
         for toggle in transitions {
             let mut s = open_mic();
             let before = stamp(&s);
-            s.change(toggle);
+            toggle(&mut s);
             let blocked = stamp(&s);
             assert!(!blocked.may_send(&s));
             assert!(!before.may_send(&s));
-            s.change(toggle);
+            toggle(&mut s);
             assert!(!blocked.may_send(&s));
             assert!(!before.may_send(&s));
             let switched = s.changed_at.unwrap();
@@ -953,6 +1230,49 @@ mod tests {
         }
     }
     #[test]
+    fn missing_devices_fall_back_in_one_update() {
+        let mut sound = Sound {
+            input: "Mic".into(),
+            output: "Speakers".into(),
+            ..Default::default()
+        };
+        let missing = [DeviceStatus::Missing, DeviceStatus::Missing];
+        assert!(sound.reset_missing_devices(&missing));
+        assert!(!sound.reset_missing_devices(&missing));
+        assert!(sound.input.is_empty() && sound.output.is_empty());
+        sound.output = "Headset".into();
+        assert!(
+            !sound.reset_missing_devices(&[DeviceStatus::Default(None), DeviceStatus::Selected])
+        );
+        assert_eq!(sound.output, "Headset");
+    }
+
+    #[test]
+    fn output_loss_discards_monitor_audio_before_recovery() {
+        let (tx, _rx) = mpsc::channel();
+        let mix = Mixer::default();
+        let mut stream = DeviceStream::new("播放设备");
+        assert!(!stream.poll_output(&tx, &mix, Ok));
+        enqueue(0, &[0.5; N], 1., RATE, &mix);
+        assert!(!stream.poll_output(&tx, &mix, |_| unreachable!()));
+        assert!(!mix.lock().unwrap().is_empty());
+        stream
+            .active
+            .as_ref()
+            .unwrap()
+            .0
+            .send("disconnected".into())
+            .unwrap();
+        assert!(stream.poll_output(&tx, &mix, |_| unreachable!()));
+        assert!(mix.lock().unwrap().is_empty());
+        stream.retry = Some(Instant::now());
+        assert!(!stream.poll_output(&tx, &mix, Ok));
+        let mut out = [1f32; 8];
+        mix_output(&mut out, 2, &mix);
+        assert_eq!(out, [0.; 8]);
+    }
+
+    #[test]
     fn stream_retries_without_spamming_or_reopening_a_healthy_device() {
         let (tx, rx) = mpsc::channel();
         let mut stream = DeviceStream::new("麦克风");
@@ -968,13 +1288,25 @@ mod tests {
         stream.poll(&tx, |_| unreachable!());
         assert!(stream.active.is_none());
         assert!(stream.issue.as_ref().unwrap().contains("test failure"));
+        let mut reported = None;
+        stream.sync_issue(&mut reported);
+        let first = reported.clone().unwrap();
+        stream.retry = Some(Instant::now());
+        stream.poll(&tx, |_| anyhow::bail!("test failure"));
+        stream.sync_issue(&mut reported);
+        assert!(Arc::ptr_eq(&first, reported.as_ref().unwrap()));
+        assert!(Arc::ptr_eq(&first, stream.issue.as_ref().unwrap()));
         stream.poll(&tx, |_| panic!("retry too early"));
         stream.retry = Some(Instant::now());
         stream.poll(&tx, |_| anyhow::bail!("still unavailable"));
         assert_eq!(rx.try_iter().count(), 1);
         assert!(stream.issue.as_ref().unwrap().contains("still unavailable"));
+        stream.sync_issue(&mut reported);
+        assert_eq!(reported, stream.issue);
         stream.retry = Some(Instant::now());
         stream.poll(&tx, Ok);
+        stream.sync_issue(&mut reported);
+        assert!(reported.is_none());
         assert!(stream.active.is_some() && stream.retry.is_none() && stream.issue.is_none());
     }
     #[test]
@@ -1007,9 +1339,10 @@ mod tests {
         let mut p = Playback::default();
         let mut peers = HashMap::new();
         let packet = || {
-            QueuedVoice::new(bytes::Bytes::from_static(&[
+            QueuedVoice::parse(bytes::Bytes::from_static(&[
                 0, 0, 0, 7, 0, 0, 0, 1, 0, 0, 0, 2, 1,
             ]))
+            .unwrap()
         };
         let queued = packet();
         peers.insert(
@@ -1027,15 +1360,15 @@ mod tests {
         p.change_volume(7, MemberVolume::toggle_block);
         assert!(!p.mix.lock().unwrap().contains_key(&7));
         assert_eq!(p.mix.lock().unwrap()[&8].len(), 2 * N);
-        assert!(!p.accept(&queued, &mut peers));
+        assert!(p.gain_for(&queued, &mut peers).is_none());
         assert!(!peers.contains_key(&7));
         let blocked = packet();
         p.change_volume(7, MemberVolume::toggle_block);
-        assert!(!p.accept(&queued, &mut peers));
-        assert!(!p.accept(&blocked, &mut peers));
+        assert!(p.gain_for(&queued, &mut peers).is_none());
+        assert!(p.gain_for(&blocked, &mut peers).is_none());
         let mut fresh = packet();
         fresh.received = p.resume_after[&7] + Duration::from_millis(1);
-        assert!(p.accept(&fresh, &mut peers));
+        assert_eq!(p.gain_for(&fresh, &mut peers), Some(VOICE_PLAYBACK_GAIN));
         let mut active = p.drain_activity().map(|(id, _)| id).collect::<Vec<_>>();
         active.sort_unstable();
         assert_eq!(active, [7, 8]);
@@ -1058,6 +1391,19 @@ mod tests {
         assert_eq!(p.drain_activity().count(), 0);
     }
     #[test]
+    fn voice_header_is_checked_before_queueing() {
+        for size in [0, 12, 1013] {
+            assert!(QueuedVoice::parse(vec![0; size].into()).is_none());
+        }
+        let p = QueuedVoice::parse(bytes::Bytes::from_static(&[
+            0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0, 5, 6,
+        ]))
+        .unwrap();
+        assert_eq!((p.id, p.room, p.seq), (3, 4, 5));
+        assert_eq!(&p.payload[..], &[6]);
+    }
+
+    #[test]
     fn opus_short_gaps_wait_briefly_and_large_jumps_do_not_fill_the_queue() {
         let mut encoder =
             opus::Encoder::new(RATE, opus::Channels::Mono, opus::Application::Voip).unwrap();
@@ -1067,13 +1413,13 @@ mod tests {
             let mut bytes = vec![0, 0, 0, 7, 0, 0, 0, 1];
             bytes.extend(seq.to_be_bytes());
             bytes.extend_from_slice(&data);
-            QueuedVoice::new(bytes.into())
+            QueuedVoice::parse(bytes.into()).unwrap()
         };
         let mut peers = HashMap::new();
         let playback = Playback::default();
         let mix = playback.mix.clone();
         let s = open_mic();
-        unpack(&packet(u32::MAX).data, &s, RATE, &mut peers, &playback);
+        play_packet(&packet(u32::MAX), &s, RATE, &mut peers, &playback);
         let next = packet(1);
         assert!(next.wait(&peers, &mix, RATE, next.received));
         assert!(!next.wait(
@@ -1082,10 +1428,10 @@ mod tests {
             RATE,
             next.received + Duration::from_millis(10)
         ));
-        unpack(&next.data, &s, RATE, &mut peers, &playback);
+        play_packet(&next, &s, RATE, &mut peers, &playback);
         assert_eq!(mix.lock().unwrap()[&7].len(), 4 * N);
-        assert!(unpack(&packet(0).data, &s, RATE, &mut peers, &playback).is_none());
-        unpack(&packet(9000).data, &s, RATE, &mut peers, &playback);
+        assert!(play_packet(&packet(0), &s, RATE, &mut peers, &playback).is_none());
+        play_packet(&packet(9000), &s, RATE, &mut peers, &playback);
         assert_eq!(mix.lock().unwrap()[&7].len(), 5 * N);
     }
 
@@ -1203,8 +1549,14 @@ mod tests {
         let playback = Playback::default();
         let mix = playback.mix.clone();
         assert_eq!(
-            unpack(&packet, &controls, RATE, &mut HashMap::new(), &playback),
-            Some(7)
+            play_packet(
+                &QueuedVoice::parse(packet.into()).unwrap(),
+                &controls,
+                RATE,
+                &mut HashMap::new(),
+                &playback
+            ),
+            Some(())
         );
         enqueue(0, &decoded, 1., RATE, &mix);
         let queues = mix.lock().unwrap();
@@ -1235,7 +1587,13 @@ mod tests {
             for id in [7u8, 8] {
                 let mut packet = vec![0, 0, 0, id, 0, 0, 0, 1, 0, 0, 0, 1];
                 packet.extend_from_slice(&data);
-                unpack(&packet, &controls, RATE, &mut peers, &playback);
+                play_packet(
+                    &QueuedVoice::parse(packet.into()).unwrap(),
+                    &controls,
+                    RATE,
+                    &mut peers,
+                    &playback,
+                );
             }
             let queues = mix.lock().unwrap();
             assert!(queues[&8].iter().any(|sample| sample.abs() > 0.05));
@@ -1256,17 +1614,21 @@ mod tests {
         assert!((-20..-10).contains(&level(&tone)));
         let mut packet = vec![0, 0, 0, 7, 0, 0, 0, 1, 0, 0, 0, 2];
         packet.extend(encoder.encode_vec_float(&tone, 1000).unwrap());
+        let mut packet = QueuedVoice::parse(packet.into()).unwrap();
         let mut s = Controls::default();
         let playback = Playback::default();
         let mix = playback.mix.clone();
         let mut peers = HashMap::new();
-        assert!(unpack(&packet, &s, 44100, &mut peers, &playback).is_none());
-        packet[7] = 0;
-        assert!(unpack(&packet, &s, 44100, &mut peers, &playback).is_none());
-        packet[7] = 1;
+        assert!(play_packet(&packet, &s, 44100, &mut peers, &playback).is_none());
+        packet.room = 0;
+        assert!(play_packet(&packet, &s, 44100, &mut peers, &playback).is_none());
+        packet.room = 1;
         s.room = 1;
-        assert_eq!(unpack(&packet, &s, 44100, &mut peers, &playback), Some(7));
-        assert!(unpack(&packet, &s, 44100, &mut peers, &playback).is_none());
+        assert_eq!(
+            play_packet(&packet, &s, 44100, &mut peers, &playback),
+            Some(())
+        );
+        assert!(play_packet(&packet, &s, 44100, &mut peers, &playback).is_none());
         let guard = mix.lock().unwrap();
         assert_eq!(guard[&7].len(), 1764);
         assert!(guard[&7].iter().any(|x| x.abs() > 0.05));

@@ -54,9 +54,28 @@ async fn fetch(
     Ok(pic)
 }
 
+async fn upload(
+    dir: PathBuf,
+    channel: Sender<net::Transfer>,
+    id: Id,
+    bytes: Vec<u8>,
+    tx: &mpsc::Sender<Loaded>,
+    token: u64,
+) -> Result<()> {
+    let hash = fingerprint(&bytes);
+    let path = dir.join(format!("{hash}.avatar"));
+    // The control stream can announce the hash before the upload is acknowledged.
+    let _ = tx.send(Loaded::Uploading(token, hash));
+    let bytes = transfer(channel, Request::Put(id), bytes).await?;
+    // A failed cache write is harmless: fetch will still request the verified blob.
+    let _ = avatar::write_blob(&path, &bytes);
+    Ok(())
+}
+
 enum Loaded {
     Picture(String, bool, Result<Picture>),
     Source(u64, Result<Option<Source>>),
+    Uploading(u64, String),
     Saved(u64, Result<()>),
     Cleared(Result<()>),
 }
@@ -72,6 +91,7 @@ pub(super) struct Editor {
 
 pub(super) struct Avatars {
     pub images: HashMap<String, Picture>,
+    has_animation: bool,
     pub editor: Editor,
     pub dirty: bool,
     pub cache_message: String,
@@ -82,6 +102,7 @@ pub(super) struct Avatars {
     generation: u64,
     needed: HashMap<String, bool>,
     pending: HashSet<String>,
+    uploading: HashMap<u64, String>,
     tx: mpsc::Sender<Loaded>,
     rx: mpsc::Receiver<Loaded>,
 }
@@ -91,10 +112,12 @@ impl Avatars {
         let (tx, rx) = mpsc::channel();
         Self {
             images: HashMap::new(),
+            has_animation: false,
             editor: Editor::default(),
             generation: 0,
             needed: HashMap::new(),
             pending: HashSet::new(),
+            uploading: HashMap::new(),
             dirty: true,
             cache_message: String::new(),
             elapsed: Duration::ZERO,
@@ -105,6 +128,56 @@ impl Avatars {
             rx,
         }
     }
+    pub(super) fn affected_by(state: &State, change: &Change) -> bool {
+        match change {
+            // A repeated hash can announce a repaired blob.
+            Change::Avatar { .. } => true,
+            Change::Joined(user) => user.avatar.is_some(),
+            Change::Left(id) => state.user(*id).is_some_and(|u| u.avatar.is_some()),
+            _ => false,
+        }
+    }
+    pub(super) fn bookmark_only(&self, mark: &Bookmark) -> bool {
+        mark.avatar
+            .as_ref()
+            .is_some_and(|hash| self.needed.get(hash) == Some(&false))
+    }
+    fn needs_fetch(&self, hash: &str) -> bool {
+        !self.images.contains_key(hash)
+            && !self.uploading.values().any(|key| key == hash)
+            && !self.pending.contains(hash)
+    }
+
+    fn finish_picture(&mut self, hash: String, online: bool, result: Result<Picture>) -> bool {
+        if !self.pending.remove(&hash) {
+            return false;
+        }
+        let Some(&needed_online) = self.needed.get(&hash) else {
+            return false;
+        };
+        let Ok(pic) = result else {
+            // A cache-only lookup can finish after the server becomes available.
+            self.dirty |= !online && needed_online;
+            return false;
+        };
+        self.has_animation |= pic.animated();
+        self.images.insert(hash, pic);
+        true
+    }
+
+    fn retain_needed(&mut self, mut discard: impl FnMut(&Picture)) {
+        self.has_animation = false;
+        self.images.retain(|hash, img| {
+            if self.needed.contains_key(hash) {
+                self.has_animation |= img.animated();
+                true
+            } else {
+                discard(img);
+                false
+            }
+        });
+    }
+
     pub(super) fn close(&mut self, w: &mut Window) {
         self.generation = self.generation.wrapping_add(1);
         if let Some(source) = self.editor.source.take() {
@@ -113,7 +186,7 @@ impl Avatars {
         self.editor = Editor::default();
     }
     pub(super) fn animate(&mut self, w: &Window) {
-        if !self.images.values().any(Picture::animated)
+        if !self.has_animation
             && !self
                 .editor
                 .source
@@ -145,20 +218,8 @@ impl Avatars {
 }
 
 impl Client {
-    fn refresh_avatars(&mut self, w: &mut Window, cx: &mut Ctx) {
-        if self.id != 0
-            && let Some(b) = self
-                .prefs
-                .bookmarks
-                .iter_mut()
-                .find(|b| b.address == self.prefs.address)
-            && b.avatar != self.world.avatar
-        {
-            b.avatar = self.world.avatar.clone();
-            self.persist();
-        }
+    fn refresh_avatar_index(&mut self, w: &mut Window) {
         let a = &mut self.avatars;
-        a.dirty = false;
         a.needed.clear();
         for hash in self
             .prefs
@@ -176,20 +237,20 @@ impl Client {
         {
             a.needed.insert(hash.clone(), true);
         }
-        a.images.retain(|hash, img| {
-            if a.needed.contains_key(hash) {
-                return true;
-            }
+        a.retain_needed(|img| {
             let _ = w.drop_image(img.image.clone());
             if let Some(tree) = &img.tree {
                 let _ = w.drop_image(tree.clone());
             }
-            false
         });
+    }
+    fn fetch_avatars(&mut self, cx: &mut Ctx) {
+        let a = &mut self.avatars;
         for (hash, &online) in &a.needed {
-            if a.images.contains_key(hash) || !a.pending.insert(hash.clone()) {
+            if !a.needs_fetch(hash) {
                 continue;
             }
+            a.pending.insert(hash.clone());
             let channel = self
                 .link
                 .as_ref()
@@ -205,33 +266,18 @@ impl Client {
                 .detach();
         }
     }
-    pub(super) fn poll_avatars(&mut self, w: &mut Window, cx: &mut Ctx) {
+    pub(super) fn poll_avatars(&mut self, w: &mut Window, cx: &mut Ctx) -> bool {
+        // Resolve changes from the previous event batch before accepting late pictures.
         if self.avatars.dirty {
-            self.refresh_avatars(w, cx);
+            self.refresh_avatar_index(w);
         }
-        if self.avatars.paused.is_some() && !native::hidden(w) {
-            cx.notify();
-        }
-        if let Some(Panel::Avatar(id)) = self.panel
-            && id != 0
-            && self.world.user(id).is_none()
-        {
-            self.close_panel(w);
-            cx.notify();
-        }
+        let mut changed = self.avatars.paused.is_some() && !self.window_hidden;
         while let Ok(message) = self.avatars.rx.try_recv() {
             let a = &mut self.avatars;
             match message {
                 Loaded::Picture(hash, online, result) => {
-                    a.pending.remove(&hash);
-                    if let Some(&needed_online) = a.needed.get(&hash) {
-                        match result {
-                            Ok(pic) => {
-                                a.images.insert(hash, pic);
-                            }
-                            Err(_) if !online && needed_online => a.dirty = true,
-                            Err(_) => {}
-                        }
+                    if !a.finish_picture(hash, online, result) {
+                        continue;
                     }
                 }
                 Loaded::Source(token, result) if token == a.generation => {
@@ -247,7 +293,15 @@ impl Client {
                         Err(e) => self.validation = format!("读取图片失败 · {e}"),
                     }
                 }
-                Loaded::Saved(token, result) if token == a.generation => {
+                Loaded::Uploading(token, hash) => {
+                    a.uploading.insert(token, hash);
+                    continue;
+                }
+                Loaded::Saved(token, result) => {
+                    a.dirty |= a.uploading.remove(&token).is_some();
+                    if token != a.generation {
+                        continue;
+                    }
                     a.editor.busy = false;
                     if let Err(error) = result {
                         self.validation = error.to_string();
@@ -263,8 +317,12 @@ impl Client {
                 }
                 _ => continue,
             }
-            cx.notify();
+            changed = true;
         }
+        if std::mem::take(&mut self.avatars.dirty) {
+            self.fetch_avatars(cx);
+        }
+        changed
     }
 
     pub(super) fn choose_avatar(&mut self, cx: &mut Ctx) {
@@ -275,7 +333,7 @@ impl Client {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some(crate::i18n::tr("选择头像").into()),
+            prompt: Some(tr("选择头像").into()),
         });
         self.validation.clear();
         self.avatars.editor.busy = true;
@@ -319,15 +377,13 @@ impl Client {
         cx.background_executor()
             .spawn(async move {
                 let result = async {
-                    let (action, bytes) = if let Some((data, size, animated)) = source {
-                        (
-                            Request::Put(id),
-                            media::export(&data, crop, size, animated, id != avatar::SERVER)?,
-                        )
+                    if let Some((data, size, animated)) = source {
+                        let bytes =
+                            media::export(&data, crop, size, animated, id != avatar::SERVER)?;
+                        upload(cache_dir(), channel, id, bytes, &tx, token).await?;
                     } else {
-                        (Request::Remove(id), Vec::new())
-                    };
-                    transfer(channel, action, bytes).await?;
+                        transfer(channel, Request::Remove(id), Vec::new()).await?;
+                    }
                     Ok(())
                 }
                 .await;
@@ -366,7 +422,106 @@ impl Client {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        Avatars, Loaded, Preferences, Request, Result, avatar, beside, fetch, fingerprint, fs, net,
+        upload,
+    };
+
+    fn picture(frames: usize) -> Result<super::Picture> {
+        let mut bytes = Vec::new();
+        {
+            let mut gif = image::codecs::gif::GifEncoder::new(&mut bytes);
+            for _ in 0..frames {
+                gif.encode_frame(image::Frame::new(image::RgbaImage::new(8, 8)))?;
+            }
+        }
+        Ok(super::media::decode(&bytes, false)?.0)
+    }
+
+    #[test]
+    fn animation_tracks_loaded_and_evicted_pictures() {
+        let mut a = Avatars::new();
+        for (key, frames) in [("still", 1), ("gif", 2)] {
+            a.needed.insert(key.into(), true);
+            a.pending.insert(key.into());
+            assert!(a.finish_picture(key.into(), true, picture(frames)));
+            assert_eq!(a.has_animation, frames > 1);
+        }
+        a.retain_needed(|_| panic!("both pictures are still needed"));
+        assert!(a.has_animation);
+        a.needed.remove("gif");
+        a.retain_needed(|p| assert!(p.animated()));
+        assert!(!a.has_animation);
+        assert_eq!(a.images.len(), 1);
+    }
+
+    #[test]
+    fn stale_and_failed_pictures_skip_repaint_but_allow_online_retry() {
+        let mut a = Avatars::new();
+        a.dirty = false;
+        a.pending.insert("gone".into());
+        assert!(!a.finish_picture("gone".into(), true, picture(2)));
+        assert!(!a.has_animation && a.images.is_empty());
+        a.needed.insert("online".into(), true);
+        for online in [false, true] {
+            a.pending.insert("online".into());
+            assert!(!a.finish_picture("online".into(), online, Err(anyhow::anyhow!("missing"))));
+            assert!(a.pending.is_empty());
+            assert_eq!(std::mem::take(&mut a.dirty), !online);
+        }
+        assert!(a.needs_fetch("online"));
+    }
+
+    #[test]
+    fn online_avatar_does_not_depend_on_bookmark() {
+        let mut avatars = Avatars::new();
+        let mut prefs = Preferences::default();
+        prefs
+            .save_bookmark(None, "Test".into(), "example.com", None, false, None)
+            .unwrap();
+        let mark = &mut prefs.bookmarks[0];
+        assert!(!avatars.bookmark_only(mark));
+        let hash = "b".repeat(64);
+        mark.avatar = Some(hash.clone());
+        avatars.needed.insert(hash.clone(), false);
+        assert!(avatars.bookmark_only(mark));
+        avatars.needed.insert(hash, true);
+        assert!(!avatars.bookmark_only(mark));
+    }
+
+    #[tokio::test]
+    async fn upload_racing_server_notification_uses_cached_pixels() -> Result<()> {
+        let dir = beside(&format!("upload-test-{}", rand::random::<u64>()));
+        let mut file = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(24, 24).write_to(&mut file, image::ImageFormat::Png)?;
+        let bytes = file.into_inner();
+        let hash = fingerprint(&bytes);
+        let mut avatars = Avatars::new();
+        let (channel, mut rx) = tokio::sync::mpsc::channel::<net::Transfer>(1);
+        let events = avatars.tx.clone();
+        let (result, ()) = tokio::join!(
+            upload(dir.clone(), channel.clone(), 7, bytes, &events, 1),
+            async {
+                let transfer = rx.recv().await.unwrap();
+                assert!(matches!(transfer.request, Request::Put(7)));
+                let Loaded::Uploading(token, key) = avatars.rx.try_recv().unwrap() else {
+                    panic!()
+                };
+                avatars.uploading.insert(token, key);
+                assert!(!avatars.needs_fetch(&hash));
+                let _ = transfer.reply.send(Ok(transfer.body));
+            }
+        );
+        result?;
+        avatars.uploading.remove(&1);
+        assert!(avatars.needs_fetch(&hash));
+        drop(rx);
+        let pic = fetch(dir.clone(), hash.clone(), Some(channel)).await?;
+        assert_eq!(pic.image.frame_count(), 1);
+        fs::remove_file(dir.join(format!("{hash}.avatar")))?;
+        fs::remove_dir(dir)?;
+        Ok(())
+    }
 
     #[tokio::test]
     async fn cached_avatar_is_verified_and_redownloaded_only_if_needed() -> Result<()> {

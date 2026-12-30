@@ -3,13 +3,42 @@
 use super::{rgb, row};
 use crate::icons::visible_width_ratio;
 use gpui::*;
+use std::{cell::RefCell, collections::HashMap};
 
 pub(super) const ACTION_ICON: f32 = 17.;
 pub(super) const TOOLBAR_WIDTH: f32 = 88.;
 const BUTTON_FONT: f32 = 13.;
 const COMPACT_FONT: f32 = 12.;
 
+// GPUI's font IDs belong to the UI thread's text system. Cache only logical
+// glyph bounds, leaving placement, truncation and DPI snapping to each line.
+#[derive(Default)]
+struct GlyphBounds(HashMap<(FontId, Pixels, char), Bounds<Pixels>>);
+
+impl GlyphBounds {
+    const LIMIT: usize = 4096;
+
+    fn get(
+        &mut self,
+        key: (FontId, Pixels, char),
+        measure: impl FnOnce() -> Option<Bounds<Pixels>>,
+    ) -> Option<Bounds<Pixels>> {
+        if let Some(&bounds) = self.0.get(&key) {
+            return Some(bounds);
+        }
+        let bounds = measure()?;
+        if self.0.len() >= Self::LIMIT {
+            self.0.clear();
+        }
+        self.0.insert(key, bounds);
+        Some(bounds)
+    }
+}
+
 fn line_ink(line: &ShapedLine, w: &Window) -> Bounds<Pixels> {
+    thread_local! {
+        static GLYPHS: RefCell<GlyphBounds> = RefCell::default();
+    }
     // Use the shaped font for each character so fallback fonts and
     // truncated names contribute only the ink that is actually shown.
     let mut ink: Option<Bounds<Pixels>> = None;
@@ -21,10 +50,13 @@ fn line_ink(line: &ShapedLine, w: &Window) -> Bounds<Pixels> {
             if ch.is_whitespace() {
                 continue;
             }
-            let Ok(mut b) = w
-                .text_system()
-                .typographic_bounds(run.font_id, line.font_size, ch)
-            else {
+            let Some(mut b) = GLYPHS.with_borrow_mut(|cache| {
+                cache.get((run.font_id, line.font_size, ch), || {
+                    w.text_system()
+                        .typographic_bounds(run.font_id, line.font_size, ch)
+                        .ok()
+                })
+            }) else {
                 continue;
             };
             if b.size.height <= px(0.) {
@@ -72,7 +104,7 @@ struct InlineIcon {
 }
 
 impl InlineIcon {
-    fn paint(&self, left: Pixels, center: Pixels, w: &mut Window, cx: &mut App) {
+    fn paint(&self, left: Pixels, center: Pixels, w: &mut Window, cx: &App) {
         let scale = w.scale_factor();
         let side = (self.side * scale).round() / scale;
         let bounds = Bounds::new(point(left, center - side / 2.), size(side, side));
@@ -190,7 +222,7 @@ fn paint_icon(
     color: u32,
     mut bounds: Bounds<Pixels>,
     w: &mut Window,
-    cx: &mut App,
+    cx: &App,
 ) {
     // GPUI rounds SVG origins. Preserve the fractional offset from the text's
     // painted center without blurring the glyphs or changing the icon size.
@@ -358,7 +390,24 @@ impl RenderOnce for ButtonContent {
 #[cfg(test)]
 mod tests {
     use super::{ButtonContent, TOOLBAR_WIDTH, action_icon_side, baseline, visible_width_ratio};
-    use gpui::{Bounds, point, px, size};
+    use gpui::{Bounds, FontId, point, px, size};
+
+    #[test]
+    fn glyph_bounds_reuse_only_matching_metrics_and_stay_bounded() {
+        let mut cache = super::GlyphBounds::default();
+        let key = (FontId(1), px(13.), '中');
+        let ink = Bounds::new(point(px(1.), px(-2.)), size(px(11.), px(13.)));
+        assert_eq!(cache.get(key, || None), None);
+        assert_eq!(cache.get(key, || Some(ink)), Some(ink));
+        assert_eq!(cache.get(key, || panic!("measured twice")), Some(ink));
+        assert_eq!(cache.get((FontId(2), px(13.), '中'), || None), None);
+        assert_eq!(cache.get((FontId(1), px(14.), '中'), || None), None);
+        assert_eq!(cache.get((FontId(1), px(13.), '文'), || None), None);
+        for id in 0..=super::GlyphBounds::LIMIT {
+            cache.get((FontId(id), px(12.), 'A'), || Some(ink));
+        }
+        assert!(cache.0.len() <= super::GlyphBounds::LIMIT);
+    }
 
     #[test]
     fn fractional_dpi_keeps_short_names_intact() {

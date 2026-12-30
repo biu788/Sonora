@@ -14,7 +14,7 @@ use std::{
 };
 
 pub const PORT: u16 = 2303;
-pub const PROTOCOL: u32 = 9;
+pub const PROTOCOL: u32 = 10;
 #[derive(Copy, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Language {
     #[default]
@@ -29,6 +29,31 @@ pub const BITRATES: [u16; 4] = [16, DEFAULT_BITRATE, 128, 192];
 pub type Id = u32;
 pub const WAITING: Id = 0;
 pub const CHAT_REJECTED: &str = "消息发送失败：";
+
+#[cfg(windows)]
+fn windows_resource(kind: u16, id: u16) -> Option<&'static [u8]> {
+    use windows_sys::Win32::System::LibraryLoader::*;
+    // Numeric resource identifiers use MAKEINTRESOURCEW. The main executable
+    // owns the read-only bytes for the entire lifetime of the process.
+    unsafe {
+        let module = GetModuleHandleW(std::ptr::null());
+        let resource = FindResourceW(module, id as _, kind as _);
+        if resource.is_null() {
+            return None;
+        }
+        let len = SizeofResource(module, resource) as usize;
+        let handle = LoadResource(module, resource);
+        if handle.is_null() || len == 0 {
+            return None;
+        }
+        let data = LockResource(handle).cast::<u8>();
+        if data.is_null() {
+            return None;
+        }
+        Some(std::slice::from_raw_parts(data, len))
+    }
+}
+
 pub fn valid_chat(text: &str) -> bool {
     !text.trim().is_empty() && text.chars().count() <= 1000 && !text.chars().any(char::is_control)
 }
@@ -261,9 +286,6 @@ impl State {
     pub fn room(&self, id: Id) -> Option<&Room> {
         self.rooms.iter().find(|u| u.id == id)
     }
-    pub fn count(&self, id: Id) -> usize {
-        self.users.iter().filter(|u| u.room == id).count()
-    }
 }
 #[derive(Copy, Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub enum Target {
@@ -323,7 +345,7 @@ pub struct Quality {
     pub loss_tenths: Option<u16>,
 }
 
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Network {
     pub id: Id,
@@ -337,7 +359,11 @@ pub enum Event {
     PasswordChanged(Id), // editor only, never the password
     Snapshot(State),
     Delta(Change),
-    Connections(Vec<Network>),
+    Connections {
+        seconds: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        watched: Option<Network>,
+    },
     Notice(String),
     Error(String),
     Chat {
@@ -383,10 +409,7 @@ pub fn fingerprint(cert: &[u8]) -> String {
     format!("{:x}", Sha256::digest(cert))
 }
 pub fn valid_label(s: &str, max: usize) -> bool {
-    !s.trim().is_empty()
-        && s.trim() == s
-        && s.chars().count() <= max
-        && !s.chars().any(char::is_control)
+    !s.is_empty() && s.trim() == s && s.chars().count() <= max && !s.chars().any(char::is_control)
 }
 
 #[cfg(test)]
@@ -406,6 +429,32 @@ mod tests {
             admin: false,
             ip: None,
         }
+    }
+
+    #[test]
+    fn label_rejects_empty_padding_and_controls() {
+        assert!(valid_label("声 音", 3));
+        assert!(!valid_label("声 音", 2));
+        for name in ["", " ", " 声音", "声音\u{3000}", "声\n音"] {
+            assert!(!valid_label(name, 10));
+        }
+    }
+
+    #[test]
+    fn connection_update_omits_local_quality() -> Result<()> {
+        let frame = serde_json::to_value(Event::Connections {
+            seconds: 9,
+            watched: None,
+        })?;
+        assert_eq!(frame, json!({"Connections": {"seconds": 9}}));
+        assert!(matches!(
+            serde_json::from_value::<Event>(frame)?,
+            Event::Connections {
+                seconds: 9,
+                watched: None
+            }
+        ));
+        Ok(())
     }
 
     #[test]

@@ -6,7 +6,7 @@ use std::fs;
 #[derive(Clone)]
 pub(super) struct Store {
     dir: PathBuf,
-    hashes: BTreeMap<String, String>,
+    hashes: Arc<BTreeMap<String, String>>,
     writes: EditGate,
 }
 
@@ -24,7 +24,7 @@ impl Store {
         );
         Ok(Self {
             dir,
-            hashes,
+            hashes: Arc::new(hashes),
             writes: EditGate::default(),
         })
     }
@@ -58,37 +58,55 @@ async fn change(hub: Shared, caller: Id, id: Id, data: Option<Vec<u8>>) -> Resul
     let permit = gate.lock_owned().await;
     tokio::task::spawn_blocking(move || -> Result<()> {
         let _permit = permit;
+        // Share the index while checking the upload. Copy only for an actual edit,
+        // outside the hub lock, with the write permit held through commit.
         let (mut store, key) = {
             let h = hub.lock().unwrap();
             (h.avatars.clone(), owner(&h, caller, id, data.is_none())?)
         };
         let old = store.hash(&key);
         let hash = if let Some(data) = data {
-            avatar::validate(&data).context("无效的头像文件")?;
             let hash = fingerprint(&data);
-            avatar::write_blob(&store.blob(&hash), &data).context("保存头像失败")?;
-            store.hashes.insert(key.clone(), hash.clone());
+            let path = store.blob(&hash);
+            // A matching index alone cannot rule out a missing or damaged file.
+            let intact = fs::metadata(&path)
+                .is_ok_and(|m| m.is_file() && m.len() == data.len() as u64)
+                && fs::read(&path).is_ok_and(|bytes| bytes == data);
+            if old.as_ref() == Some(&hash) && intact {
+                return Ok(());
+            }
+            avatar::validate(&data).context("无效的头像文件")?;
+            if !intact {
+                avatar::write_blob(&path, &data).context("保存头像失败")?;
+            }
             Some(hash)
         } else {
-            if store.hashes.remove(&key).is_none() {
+            if old.is_none() {
                 return Ok(());
             }
             None
         };
-        let index = store.dir.join("index.json");
-        if let Err(error) = save(&index, &store.hashes) {
-            if let Some(hash) = &hash
-                && !hub
-                    .lock()
-                    .unwrap()
-                    .avatars
-                    .hashes
-                    .values()
-                    .any(|h| h == hash)
-            {
-                let _ = fs::remove_file(store.blob(hash));
+        if old != hash {
+            let hashes = Arc::make_mut(&mut store.hashes);
+            if let Some(value) = &hash {
+                hashes.insert(key.clone(), value.clone());
+            } else {
+                hashes.remove(&key);
             }
-            return Err(error.context("保存头像索引失败"));
+            if let Err(error) = save(&store.dir.join("index.json"), hashes) {
+                if let Some(hash) = &hash
+                    && !hub
+                        .lock()
+                        .unwrap()
+                        .avatars
+                        .hashes
+                        .values()
+                        .any(|h| h == hash)
+                {
+                    let _ = fs::remove_file(store.blob(hash));
+                }
+                return Err(error.context("保存头像索引失败"));
+            }
         }
         let unused = old
             .filter(|old| !store.hashes.values().any(|h| h == old))
@@ -103,7 +121,7 @@ async fn change(hub: Shared, caller: Id, id: Id, data: Option<Vec<u8>>) -> Resul
                     .values_mut()
                     .filter(|p| p.user.identity == key)
                     .map(|p| {
-                        p.user.avatar = hash.clone();
+                        p.user.avatar.clone_from(&hash);
                         p.user.id
                     })
                     .collect()

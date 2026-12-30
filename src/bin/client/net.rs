@@ -19,7 +19,12 @@ pub(super) enum Update {
     Quality(Quality),
     Control(Event),
     Error(String),
-    Joined { hash: String, id: Id, state: State },
+    Joined {
+        hash: String,
+        id: Id,
+        state: State,
+        status: (bool, bool),
+    },
     Closed(String),
 }
 pub(super) struct Transfer {
@@ -37,7 +42,11 @@ pub(super) struct Link {
 }
 impl Drop for Link {
     fn drop(&mut self) {
-        self.controls.lock().unwrap().change(|s| s.muted = true);
+        {
+            let mut controls = self.controls.lock().unwrap();
+            let deaf = controls.deaf;
+            controls.set_status(true, deaf);
+        }
         let _ = self.commands.try_send(Command::Logout);
         // Allow the worker to deliver the final QUIC frame even on window close.
         let _ = self.stopped.recv_timeout(Duration::from_millis(250));
@@ -164,12 +173,11 @@ pub(super) fn endpoint(v6: bool) -> Result<Endpoint> {
     ep.set_default_client_config(cfg);
     Ok(ep)
 }
-fn channel_audio(state: &State, id: Id) -> Result<(Id, u16)> {
+fn channel_audio(state: &State, room: Id) -> Result<(Id, u16)> {
     ensure!(
         state.rooms.iter().all(|r| BITRATES.contains(&r.bitrate)),
         "频道码率无效"
     );
-    let room = state.user(id).context("服务器状态缺少当前成员")?.room;
     if room == WAITING {
         return Ok((room, 0));
     }
@@ -216,20 +224,6 @@ fn update_audio(change: &Change, id: Id, controls: &Mutex<Controls>) -> Result<(
         _ => {}
     }
     Ok(())
-}
-
-fn initial_state(event: Event, id: Id, requested_admin: bool) -> Result<State> {
-    let state = match event {
-        Event::Snapshot(state) => state,
-        Event::Bye(reason) => anyhow::bail!(reason),
-        _ => anyhow::bail!("服务器未返回初始成员信息"),
-    };
-    let me = state.user(id).context("服务器状态缺少当前成员")?;
-    ensure!(
-        !requested_admin || me.admin,
-        "服务器未确认管理员权限，请检查管理密钥"
-    );
-    Ok(state)
 }
 
 const LOSS_WINDOW: Duration = Duration::from_secs(30);
@@ -316,11 +310,27 @@ async fn connect(
         };
         // Welcome assigns the ID. Only the first snapshot confirms the role.
         let requested_admin = matches!(&login, Command::Login { admin, .. } if !admin.is_empty());
-        let state = initial_state(recv(&mut rx, 512 * 1024).await?, id, requested_admin)?;
-        let audio = channel_audio(&state, id)?;
-        Ok::<_, anyhow::Error>((ep, conn, tx, rx, id, hash, state, audio))
+        let state = match recv(&mut rx, 512 * 1024).await? {
+            Event::Snapshot(state) => state,
+            Event::Bye(reason) => anyhow::bail!(reason),
+            _ => anyhow::bail!("服务器未返回初始成员信息"),
+        };
+        let me = state.user(id).context("服务器状态缺少当前成员")?;
+        ensure!(
+            !requested_admin || me.admin,
+            "服务器未确认管理员权限，请检查管理密钥"
+        );
+        let audio = channel_audio(&state, me.room)?;
+        let status = (me.muted, me.deaf);
+        let joined = Update::Joined {
+            hash,
+            id,
+            state,
+            status,
+        };
+        Ok::<_, anyhow::Error>((ep, conn, tx, rx, id, joined, audio))
     };
-    let (ep, conn, mut tx, mut rx, id, hash, state, audio) = tokio::select! {
+    let (ep, conn, mut tx, mut rx, id, joined, audio) = tokio::select! {
         r=timeout(Duration::from_secs(9),handshake)=>r.context("连接超时，请检查服务器和 UDP 端口")??,
         _=input.recv()=>return Ok(())
     };
@@ -328,20 +338,28 @@ async fn connect(
         let mut ctl = controls.lock().unwrap();
         ctl.set_channel(audio.0, audio.1);
     }
-    ui.send(Update::Joined { hash, id, state }).ok();
+    ui.send(joined).ok();
     let images = conn.clone();
     tokio::spawn(async move {
         while let Some(transfer) = files.recv().await {
-            let result = avatar::transfer(&images, transfer.request, &transfer.body).await;
+            // Return the original buffer on successful upload for the local cache.
+            let uploading = matches!(transfer.request, avatar::Request::Put(_));
+            let result = avatar::transfer(&images, transfer.request, &transfer.body)
+                .await
+                .map(|response| if uploading { transfer.body } else { response });
             let _ = transfer.reply.send(result);
         }
     });
     let (voice, frames) = mpsc::sync_channel(96);
-    let audio_conn = conn.clone();
+    let audio_link = audio::VoiceLink {
+        conn: conn.clone(),
+        id,
+        incoming: frames,
+    };
     let state = controls.clone();
     let notifications = ui.clone();
     std::thread::spawn(move || {
-        if let Err(e) = audio::run(Some(&audio_conn), id, &state, &frames, &notifications) {
+        if let Err(e) = audio::run(Some(&audio_link), &state, &notifications) {
             notifications
                 .send(Update::Error(format!("语音不可用：{e:#}")))
                 .ok();
@@ -402,9 +420,9 @@ async fn connect(
                 playback
                     .lock()
                     .unwrap()
-                    .talking(sender, room, std::time::Instant::now());
-            } else if (13..=1012).contains(&packet.len()) {
-                let _ = voice.try_send(audio::QueuedVoice::new(packet));
+                    .talking(sender, room, Instant::now());
+            } else if let Some(frame) = audio::QueuedVoice::parse(packet) {
+                let _ = voice.try_send(frame);
             }
         }
     };
@@ -595,15 +613,21 @@ mod tests {
             bitrate: DEFAULT_BITRATE,
             locked: false,
         });
-        assert_eq!(channel_audio(&state, 1).unwrap(), (WAITING, 0));
+        assert_eq!(
+            channel_audio(&state, state.users[0].room).unwrap(),
+            (WAITING, 0)
+        );
         for rate in [8, 24, 32, 48, 96] {
             state.rooms[0].bitrate = rate;
-            assert!(channel_audio(&state, 1).is_err());
+            assert!(channel_audio(&state, state.users[0].room).is_err());
         }
         state.users[0].room = 1;
         for rate in BITRATES {
             state.rooms[0].bitrate = rate;
-            assert_eq!(channel_audio(&state, 1).unwrap(), (1, rate));
+            assert_eq!(
+                channel_audio(&state, state.users[0].room).unwrap(),
+                (1, rate)
+            );
         }
     }
 }

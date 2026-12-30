@@ -1,8 +1,29 @@
 //! The client and server each embed their own logo as icon group 1.
 use std::ptr::null;
 use windows_sys::Win32::{
-    Foundation::HWND, System::LibraryLoader::GetModuleHandleW, UI::WindowsAndMessaging::*,
+    Foundation::HWND,
+    System::LibraryLoader::GetModuleHandleW,
+    UI::{Shell::*, WindowsAndMessaging::*},
 };
+
+/// Use the same PNGs as the Windows icon, choosing the closest physical size.
+pub fn logo_png(pixels: u32) -> Option<&'static [u8]> {
+    const RT_GROUP_ICON: u16 = 14;
+    const RT_ICON: u16 = 3;
+    let group = crate::windows_resource(RT_GROUP_ICON, 1)?;
+    let count = u16::from_le_bytes(group.get(4..6)?.try_into().ok()?) as usize;
+    // A 14-byte GRPICONDIRENTRY ends in a resource ID instead of a file offset.
+    let entry = group
+        .get(6..6 + 14 * count)?
+        .as_chunks::<14>()
+        .0
+        .iter()
+        .min_by_key(|e| {
+            let size = if e[0] == 0 { 256 } else { u32::from(e[0]) };
+            size.abs_diff(pixels)
+        })?;
+    crate::windows_resource(RT_ICON, u16::from_le_bytes([entry[12], entry[13]]))
+}
 
 fn load(small: bool) -> HICON {
     let (width, height) = if small {
@@ -23,8 +44,24 @@ fn load(small: bool) -> HICON {
     }
 }
 
-pub fn tray_icon() -> HICON {
-    load(true)
+/// Add, update or remove one notification area icon.
+/// # Safety
+/// The caller must supply its own window handle and callback message.
+pub unsafe fn notify_tray(hwnd: HWND, op: u32, id: u32, callback: u32, tip: &str) -> bool {
+    let mut data = NOTIFYICONDATAW {
+        cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: id,
+        uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+        uCallbackMessage: callback,
+        hIcon: load(true),
+        ..Default::default()
+    };
+    let limit = data.szTip.len() - 1;
+    for (dst, src) in data.szTip.iter_mut().take(limit).zip(tip.encode_utf16()) {
+        *dst = src;
+    }
+    unsafe { Shell_NotifyIconW(op, &data) != 0 }
 }
 
 /// Install both sizes on the application's own top-level window.

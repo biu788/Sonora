@@ -24,16 +24,13 @@ pub fn validate(data: &[u8]) -> Result<()> {
         !data.is_empty() && data.len() <= MAX_BYTES,
         "头像大小应在 5 MB 以内"
     );
-    let dimensions = image::ImageReader::new(Cursor::new(data))
-        .with_guessed_format()?
-        .into_dimensions()?;
-    ensure!(
-        dimensions.0 == dimensions.1 && (1..=SIDE).contains(&dimensions.0),
-        "请使用裁剪后的方形头像"
-    );
     match image::guess_format(data)? {
         ImageFormat::Gif => {
             let decoder = image::codecs::gif::GifDecoder::new(Cursor::new(data))?;
+            ensure!(
+                valid_dimensions(decoder.dimensions()),
+                "请使用裁剪后的方形头像"
+            );
             let mut frames = decoder.into_frames();
             frames.next().context("空白 GIF")??;
             for frame in frames {
@@ -42,6 +39,10 @@ pub fn validate(data: &[u8]) -> Result<()> {
         }
         ImageFormat::Png => {
             let decoder = image::codecs::png::PngDecoder::new(Cursor::new(data))?;
+            ensure!(
+                valid_dimensions(decoder.dimensions()),
+                "请使用裁剪后的方形头像"
+            );
             ensure!(!decoder.is_apng()?, "动态头像请使用 GIF");
             let mut pixels = vec![0; decoder.total_bytes() as usize];
             decoder.read_image(&mut pixels)?;
@@ -49,6 +50,10 @@ pub fn validate(data: &[u8]) -> Result<()> {
         _ => anyhow::bail!("无效的头像格式"),
     }
     Ok(())
+}
+
+pub fn valid_dimensions((width, height): (u32, u32)) -> bool {
+    width == height && (1..=SIDE).contains(&width)
 }
 
 pub fn write_blob(path: &Path, data: &[u8]) -> Result<()> {

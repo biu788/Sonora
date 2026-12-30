@@ -34,6 +34,40 @@ const GOLD: u32 = 0xe9bb73;
 const COMPACT_WIDTH: f32 = 720.;
 const TITLE_HEIGHT: f32 = 40.;
 const TITLE_LOGO: u16 = 24;
+
+pub(super) fn visible_details(width: Pixels, panel: Option<Panel>, selected: Pick) -> Option<Pick> {
+    (width >= px(COMPACT_WIDTH) || panel == Some(Panel::Details)).then_some(selected)
+}
+
+pub(super) fn watched_member(
+    width: Pixels,
+    panel: Option<Panel>,
+    selected: Pick,
+    me: Id,
+) -> Option<Id> {
+    match visible_details(width, panel, selected) {
+        Some(Pick::Person(id)) if id != me => Some(id),
+        _ => None,
+    }
+}
+
+pub(super) fn connection_changed(
+    details: Option<Pick>,
+    me: Id,
+    elapsed_changed: bool,
+    old: Option<sonora::Network>,
+    new: Option<sonora::Network>,
+) -> bool {
+    match details {
+        Some(Pick::Person(id)) if id != me => {
+            old.filter(|n| n.id == id) != new.filter(|n| n.id == id)
+        }
+        // The server uptime clock also uses the one-second connection tick.
+        Some(Pick::Server | Pick::None | Pick::Person(_)) => elapsed_changed,
+        Some(Pick::Room(_)) | None => false,
+    }
+}
+
 // GPUI renders all views of this single-window client on the UI thread.
 thread_local! {static LIGHT:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};}
 pub(super) fn apply_theme(light: bool, w: &mut Window, cx: &mut App) {
@@ -102,8 +136,7 @@ fn title(s: impl Into<SharedString>, size: f32) -> Div {
 fn aligned_title(text: impl Into<SharedString>, size: f32) -> Div {
     aligned_label(text, size, FG).font_weight(FontWeight::SEMIBOLD)
 }
-fn name_tooltip(name: &str) -> impl Fn(&mut Window, &mut App) -> AnyView + use<> {
-    let text = SharedString::from(name.to_owned());
+fn name_tooltip(text: SharedString) -> impl Fn(&mut Window, &mut App) -> AnyView {
     move |w, cx| gpui_component::tooltip::Tooltip::new(text.clone()).build(w, cx)
 }
 fn icon_row(glyph: &'static str, color: u32, caption: Div) -> Div {
@@ -189,18 +222,14 @@ fn format_uptime(secs: u64) -> String {
         clock
     }
 }
-fn voice_wave(talking: bool, size: f32) -> Div {
+fn voice_wave(talking: bool, size: f32, heights: &[f32; 5]) -> Div {
     if talking {
-        let phase = (chrono::Local::now().timestamp_millis().rem_euclid(800) as f32)
-            * std::f32::consts::TAU
-            / 800.;
         return row()
             .size(px(size))
             .flex_shrink_0()
             .justify_center()
             .gap(px(size * 0.075))
-            .children((0..5).map(|i| {
-                let amplitude = 0.55 + 0.35 * (phase + i as f32 * 1.5).sin();
+            .children(heights.iter().map(|&amplitude| {
                 div()
                     .w(px(size * 0.125))
                     .h(px(size * amplitude))
@@ -325,12 +354,12 @@ fn with_description(body: Div, text: &str) -> Div {
     .child(divider())
 }
 #[derive(Clone)]
-struct DragUser(Id, String);
+struct DragUser(Id, SharedString);
 #[derive(Clone)]
 struct DragRoom {
     id: Id,
     parent: Option<Id>,
-    name: String,
+    name: SharedString,
 }
 impl Render for DragRoom {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
@@ -359,20 +388,48 @@ impl Render for DragUser {
 }
 // Keep the server's ordering within each parent, including the waiting area.
 #[derive(Default)]
-struct TreeIndex<'a> {
-    rooms: HashMap<Option<Id>, Vec<&'a sonora::Room>>,
-    members: HashMap<Id, Vec<&'a User>>,
-    current: Id,
-    admin: bool,
+pub(super) struct TreeIndex {
+    // Keep positions only. Names, avatars and status come from the live state.
+    rooms: HashMap<Option<Id>, Vec<usize>>,
+    members: HashMap<Id, Vec<usize>>,
+    blocked: HashSet<Id>,
+    pub(super) current: Id,
+    pub(super) admin: bool,
 }
-impl<'a> TreeIndex<'a> {
-    fn new(state: &'a State, id: Id) -> Self {
-        let mut tree = Self::default();
-        for room in &state.rooms {
-            tree.rooms.entry(room.parent).or_default().push(room);
+impl TreeIndex {
+    pub(super) fn affected_by(state: &State, change: &Change) -> bool {
+        match change {
+            Change::Joined(_)
+            | Change::Left(_)
+            | Change::Moved { .. }
+            | Change::RoomDeleted(_)
+            | Change::RoomReordered { .. } => true,
+            Change::RoomSaved(room) => state
+                .room(room.id)
+                .is_none_or(|old| old.parent != room.parent),
+            Change::Avatar { .. }
+            | Change::Address { .. }
+            | Change::Server { .. }
+            | Change::Renamed { .. }
+            | Change::Status { .. } => false,
         }
-        for user in &state.users {
-            tree.members.entry(user.room).or_default().push(user);
+    }
+
+    pub(super) fn set_blocked(&mut self, id: Id, blocked: bool) {
+        if blocked {
+            self.blocked.insert(id);
+        } else {
+            self.blocked.remove(&id);
+        }
+    }
+
+    fn new(state: &State, id: Id) -> Self {
+        let mut tree = Self::default();
+        for (index, room) in state.rooms.iter().enumerate() {
+            tree.rooms.entry(room.parent).or_default().push(index);
+        }
+        for (index, user) in state.users.iter().enumerate() {
+            tree.members.entry(user.room).or_default().push(index);
             if user.id == id {
                 tree.current = user.room;
                 tree.admin = user.admin;
@@ -426,6 +483,7 @@ impl Client {
         if self.prefs.light != light {
             self.prefs.light = light;
             apply_theme(light, w, cx);
+            self.refresh_messages(cx);
             self.persist();
             cx.notify();
         }
@@ -526,9 +584,7 @@ impl Client {
                 connect,
                 |this, w, cx| {
                     if this.link.is_some() {
-                        this.disconnect("已断开连接".into(), w);
-                        set(&this.nick, this.prefs.nickname.clone(), w, cx);
-                        set(&this.draft, String::new(), w, cx);
+                        this.disconnect("已断开连接".into(), w, cx);
                     } else {
                         this.connect(cx);
                     }
@@ -546,7 +602,7 @@ impl Client {
                 ),
                 |this, _, _| {
                     this.prefs.muted = !this.prefs.muted;
-                    this.sync_sound(true);
+                    this.sync_mute_status();
                     this.play_cue(if this.prefs.muted {
                         Cue::MicOff
                     } else {
@@ -566,7 +622,7 @@ impl Client {
                 ),
                 |this, _, _| {
                     this.prefs.deaf = !this.prefs.deaf;
-                    this.sync_sound(true);
+                    this.sync_mute_status();
                     this.play_cue(if this.prefs.deaf {
                         Cue::Deaf
                     } else {
@@ -712,6 +768,7 @@ impl Client {
                     })
                     .children(self.prefs.bookmarks.iter().enumerate().map(|(i, b)| {
                         let host = b.address.clone();
+                        let name = SharedString::from(b.name.clone());
                         col()
                             .on_mouse_down(MouseButton::Right, cx.listener(move |t, e: &MouseDownEvent, w, cx| {
                                 if t.link.is_none() {
@@ -729,7 +786,7 @@ impl Client {
                             .child(
                                 row()
                                     .id(("saved-server", i))
-                                    .tooltip(name_tooltip(&b.name))
+                                    .tooltip(name_tooltip(name.clone()))
                                     .cursor_pointer()
                                     .gap_3()
                                     .px_3()
@@ -739,7 +796,7 @@ impl Client {
                                     .when(matches!(self.menu,Some((_,MenuTarget::Bookmark(j))) if j==i),|s|s.bg(rgb(SEL)))
                                     .hover(|s| s.bg(rgb(SURFACE)))
                                     .child(self.bookmark_avatar(b, BLUE))
-                                    .child(aligned_title(b.name.clone(), 14.).flex_1())
+                                    .child(aligned_title(name, 14.).flex_1())
                                     .child(icon("right", 15., DIM))
                                     .on_click(cx.listener(move |t, _, w, cx| {
                                         if t.link.is_none() {
@@ -774,6 +831,7 @@ impl Client {
     }
     fn login(&self, compact: bool, cx: &Ctx) -> Div {
         let busy = self.link.is_some();
+        let password_error = self.message.contains("服务器密码错误");
         let address = net::address(&self.addr.read(cx).value());
         let stored = self.prefs.admin_keys.contains_key(&address);
         let entered = !self.advanced && !self.admin.read(cx).value().trim().is_empty();
@@ -802,10 +860,9 @@ impl Client {
                         3,
                     ))),
             )
-            .when(
-                !self.message.is_empty() && self.message.contains("服务器密码错误"),
-                |s| s.child(label(tr("服务器密码错误，请重新输入"), 13., RED)),
-            )
+            .when(password_error, |s| {
+                s.child(label(tr("服务器密码错误，请重新输入"), 13., RED))
+            })
             .child(
                 row()
                     .gap_2()
@@ -862,20 +919,17 @@ impl Client {
             .when(!self.outbox.unconfirmed.is_empty(), |s| {
                 s.child(self.copy_unconfirmed(cx))
             })
-            .when(
-                !self.message.is_empty() && !self.message.contains("服务器密码错误"),
-                |s| {
-                    s.child(label(
-                        i18n::message(&self.message),
-                        13.,
-                        if self.message.starts_with("已") {
-                            DIM
-                        } else {
-                            RED
-                        },
-                    ))
-                },
-            )
+            .when(!self.message.is_empty() && !password_error, |s| {
+                s.child(label(
+                    i18n::message(&self.message),
+                    13.,
+                    if self.message.starts_with("已") {
+                        DIM
+                    } else {
+                        RED
+                    },
+                ))
+            })
             .child(
                 button(
                     cx,
@@ -889,7 +943,7 @@ impl Client {
                     ACCENT,
                     |t, w, cx| {
                         if t.link.is_some() {
-                            t.disconnect("已取消连接".into(), w)
+                            t.disconnect("已取消连接".into(), w, cx)
                         } else {
                             t.connect(cx)
                         }
@@ -946,9 +1000,25 @@ impl Client {
                 cx.notify();
             }))
     }
+    fn toggle_collapsed(&mut self, id: Id) {
+        if !self.collapsed.remove(&id) {
+            self.collapsed.insert(id);
+        }
+    }
+    fn tree_index(&self) -> &TreeIndex {
+        self.tree_index.get_or_init(|| {
+            let mut tree = TreeIndex::new(&self.world, self.id);
+            if let Some(link) = &self.link {
+                tree.blocked
+                    .extend(link.playback.lock().unwrap().blocked_ids());
+            }
+            tree
+        })
+    }
     fn tree(&self, compact: bool, cx: &Ctx) -> Div {
         let root = self.selected == Pick::Server;
-        let tree = TreeIndex::new(&self.world, self.id);
+        let server_name = SharedString::from(self.world.name.clone());
+        let tree = self.tree_index();
         let server_image = self
             .world
             .avatar
@@ -983,8 +1053,8 @@ impl Client {
             }))
             .into_any_element(),
         );
-        self.member_nodes(&tree, 0, 9., compact, &mut nodes, cx);
-        self.nodes(&tree, None, 0, compact, &mut nodes, cx);
+        self.member_nodes(tree, 0, 9., compact, &mut nodes, cx);
+        self.nodes(tree, None, 0, compact, &mut nodes, cx);
         col()
             .size_full()
             .bg(rgb(SIDE))
@@ -1019,9 +1089,7 @@ impl Client {
                                         cx,
                                     ))
                                     .child(
-                                        aligned_title(self.world.name.clone(), 14.)
-                                            .flex_1()
-                                            .h_full(),
+                                        aligned_title(server_name.clone(), 14.).flex_1().h_full(),
                                     )
                             })
                             .when(server_image.is_none(), |s| {
@@ -1031,7 +1099,7 @@ impl Client {
                                         px(20.),
                                         BLUE,
                                         rems(0.5),
-                                        self.world.name.clone(),
+                                        server_name.clone(),
                                         FG,
                                     )
                                     .font_weight(FontWeight::SEMIBOLD),
@@ -1039,7 +1107,7 @@ impl Client {
                             })
                             .id("root")
                             .w_full()
-                            .tooltip(name_tooltip(&self.world.name))
+                            .tooltip(name_tooltip(server_name))
                             .h(px(38.))
                             .flex_shrink_0()
                             .pr_3()
@@ -1098,7 +1166,7 @@ impl Client {
     }
     fn nodes(
         &self,
-        tree: &TreeIndex<'_>,
+        tree: &TreeIndex,
         parent: Option<Id>,
         depth: usize,
         compact: bool,
@@ -1108,7 +1176,9 @@ impl Client {
         if depth >= 4 {
             return;
         }
-        for room in tree.rooms.get(&parent).into_iter().flatten() {
+        for &index in tree.rooms.get(&parent).into_iter().flatten() {
+            let room = &self.world.rooms[index];
+            let name = SharedString::from(room.name.clone());
             let id = room.id;
             let selected = self.selected == Pick::Room(id);
             let highlight = if id == tree.current {
@@ -1129,9 +1199,7 @@ impl Client {
                 .when(can_fold, |s| {
                     s.child(icon(if closed { "right" } else { "down" }, 14., DIM))
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            if !this.collapsed.remove(&id) {
-                                this.collapsed.insert(id);
-                            }
+                            this.toggle_collapsed(id);
                             cx.stop_propagation();
                             cx.notify()
                         }))
@@ -1155,7 +1223,7 @@ impl Client {
                     px(16.),
                     highlight.unwrap_or(DIM),
                     px(7.),
-                    room.name.clone(),
+                    name.clone(),
                     highlight.unwrap_or(FG),
                 ))
                 .when(room.locked, |s| s.child(icon("lock", 14., GOLD)))
@@ -1167,14 +1235,9 @@ impl Client {
                             .group_hover("room-row", Styled::visible)
                             .child(icon("grip", 16., DIM)),
                     )
-                    .on_drag(
-                        DragRoom {
-                            id,
-                            parent,
-                            name: room.name.clone(),
-                        },
-                        |data, _, _, cx| cx.new(|_| data.clone()),
-                    )
+                    .on_drag(DragRoom { id, parent, name }, |data, _, _, cx| {
+                        cx.new(|_| data.clone())
+                    })
                     .child(Self::room_drop_zone(id, parent, false, cx))
                     .child(Self::room_drop_zone(id, parent, true, cx))
                 })
@@ -1213,14 +1276,16 @@ impl Client {
     }
     fn member_nodes(
         &self,
-        tree: &TreeIndex<'_>,
+        tree: &TreeIndex,
         id: Id,
         indent: f32,
         compact: bool,
         nodes: &mut Vec<AnyElement>,
         cx: &Ctx,
     ) {
-        for &u in tree.members.get(&id).into_iter().flatten() {
+        for &index in tree.members.get(&id).into_iter().flatten() {
+            let u = &self.world.users[index];
+            let name = SharedString::from(u.name.clone());
             let uid = u.id;
             let me = uid == self.id;
             let talking = id != 0 && self.speaking.contains_key(&uid);
@@ -1246,16 +1311,16 @@ impl Client {
                         .min_w_0()
                         .gap(px(4.))
                         .child(
-                            aligned_label(u.name.clone(), 13., if talking { MINT } else { SECOND })
+                            aligned_label(name.clone(), 13., if talking { MINT } else { SECOND })
                                 .h(px(16.)),
                         )
-                        .child(voice_wave(talking, 16.)),
+                        .child(voice_wave(talking, 16., &self.wave_heights)),
                 )
-                .when(self.member_volume(uid) == 0, |s| {
+                .when(tree.blocked.contains(&uid), |s| {
                     s.child(
                         div()
                             .id(("blocked", uid as usize))
-                            .tooltip(name_tooltip(tr("已屏蔽语音")))
+                            .tooltip(name_tooltip(tr("已屏蔽语音").into()))
                             .flex()
                             .flex_shrink_0()
                             .child(icon("blocked", 15., RED)),
@@ -1295,7 +1360,7 @@ impl Client {
                     }),
                 )
                 .when(me || (tree.admin && id != 0), |s| {
-                    s.on_drag(DragUser(uid, u.name.clone()), |data, _, _, cx| {
+                    s.on_drag(DragUser(uid, name), |data, _, _, cx| {
                         cx.new(|_| data.clone())
                     })
                 });
@@ -1315,7 +1380,7 @@ impl Client {
             Pick::Room(id) => {
                 if let Some(r) = self.world.room(id) {
                     let here = id == self.room();
-                    let count = self.world.count(id);
+                    let count = self.tree_index().members.get(&id).map_or(0, Vec::len);
                     body = body.child(
                         row()
                             .gap_3()
@@ -1392,12 +1457,21 @@ impl Client {
             Pick::Person(id) => {
                 if let Some(u) = self.world.user(id) {
                     let me = id == self.id;
-                    let volume = self.member_volume(id);
+                    let blocked = self.tree_index().blocked.contains(&id);
+                    let (quality, seconds) = if me {
+                        (self.local_quality, self.online_seconds)
+                    } else {
+                        self.watched_network
+                            .filter(|n| n.id == id)
+                            .map(|n| (n.quality, Some(n.seconds)))
+                            .unwrap_or_default()
+                    };
+                    let talking = u.room != 0 && self.speaking.contains_key(&id);
                     let status = if u.deaf {
                         tr("已静音")
                     } else if u.muted {
                         tr("已闭麦")
-                    } else if u.room != 0 && self.speaking.contains_key(&id) {
+                    } else if talking {
                         tr("正在发言")
                     } else {
                         tr("在线")
@@ -1408,23 +1482,12 @@ impl Client {
                                 .gap_3()
                                 .child(Self::avatar_link(id, self.avatar_image(Some(u), 48.), cx))
                                 .child(aligned_title(u.name.clone(), 20.).min_w_0())
-                                .child(voice_wave(
-                                    u.room != 0 && self.speaking.contains_key(&id),
-                                    18.,
-                                ))
+                                .child(voice_wave(talking, 18., &self.wave_heights))
                                 .child(pill(status, MINT))
-                                .when(volume == 0, |s| s.child(icon("blocked", 15., RED))),
+                                .when(blocked, |s| s.child(icon("blocked", 15., RED))),
                         )
-                        .child(info_row(tr("网络状态")).child(network_label(
-                            if me {
-                                self.local_quality
-                            } else {
-                                self.members.get(&id).map(|n| n.quality).unwrap_or_default()
-                            },
-                            None,
-                        )))
-                        .when_some(self.members.get(&id), |s, n| {
-                            let sec = n.seconds;
+                        .child(info_row(tr("网络状态")).child(network_label(quality, None)))
+                        .when_some(seconds, |s, sec| {
                             s.child(info(
                                 tr("在线时长"),
                                 format!("{:02}:{:02}:{:02}", sec / 3600, sec / 60 % 60, sec % 60),
@@ -1470,15 +1533,15 @@ impl Client {
                             s.child(row().gap_2().child(button(
                                 cx,
                                 "silence",
-                                if volume == 0 { "blocked" } else { "" },
-                                if volume == 0 {
+                                if blocked { "blocked" } else { "" },
+                                if blocked {
                                     tr("取消屏蔽")
                                 } else {
                                     tr("屏蔽语音")
                                 },
                                 SECOND,
                                 move |this, _, _| {
-                                    this.change_volume(id, MemberVolume::toggle_block)
+                                    this.change_volume(id, MemberVolume::toggle_block);
                                 },
                             )))
                         })
@@ -1530,15 +1593,16 @@ impl Client {
                 }
             }
             Pick::None | Pick::Server => {
+                let name = SharedString::from(self.world.name.clone());
                 body = body.child(
                     row()
                         .gap_3()
                         .child(Self::avatar_link(0, self.avatar_image(None, 48.), cx))
                         .child(
-                            aligned_title(self.world.name.clone(), 21.)
+                            aligned_title(name.clone(), 21.)
                                 .flex_1()
                                 .id("server-name")
-                                .tooltip(name_tooltip(&self.world.name)),
+                                .tooltip(name_tooltip(name)),
                         ),
                 );
                 body = with_description(body, &self.world.description)
@@ -1607,77 +1671,12 @@ impl Client {
                     .child(self.detail_body(cx)),
             )
     }
-    fn chat(&self, width: Pixels, cx: &Ctx) -> Div {
-        let compact = width < px(COMPACT_WIDTH);
-        let mut tabs = vec![(Target::Server, "server", tr("服务器").to_string())];
-        if let Some(r) = self.world.room(self.room()) {
-            tabs.push((self.room_tab(), "room", r.name.clone()))
-        }
-        tabs.extend(
-            self.private
-                .iter()
-                .map(|chat| (Target::Private(chat.key), "chat", chat.name.clone())),
-        );
-        let bar = row()
-            .id("tabs")
-            .w_full()
-            .min_w_0()
-            .overflow_x_scroll()
-            .h(px(42.))
-            .flex_shrink_0()
-            .px_3()
-            .bg(rgb(SIDE))
-            .children(
-                tabs.into_iter()
-                    .enumerate()
-                    .map(|(i, (target, img, name))| {
-                        let selected = self.tab == target;
-                        let color = if selected { BLUE } else { SECOND };
-                        icon_row(img, color, aligned_label(name, 13., color).max_w(px(170.)))
-                            .id(("tab", i))
-                            .px_3()
-                            .h_full()
-                            .flex_shrink_0()
-                            .border_b_2()
-                            .border_color(rgb(if selected { BLUE } else { SIDE }))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(rgb(SURFACE)))
-                            .when(!selected && self.unread.contains(&target), |s| {
-                                s.child(dot(MINT))
-                            })
-                            .when(matches!(target, Target::Private(_)), |s| {
-                                s.child(
-                                    row()
-                                        .id(("close-tab", i))
-                                        .size(px(17.))
-                                        .justify_center()
-                                        .hover(|s| s.bg(rgb(LINE)))
-                                        .child(icon("close", 14., DIM))
-                                        .on_click(cx.listener(move |this, _, w, cx| {
-                                            this.private
-                                                .retain(|chat| Target::Private(chat.key) != target);
-                                            if this.tab == target {
-                                                this.switch(this.room_tab(), w, cx)
-                                            }
-                                            cx.stop_propagation();
-                                            cx.notify();
-                                        })),
-                                )
-                            })
-                            .on_click(cx.listener(move |this, _, w, cx| {
-                                this.switch(target, w, cx);
-                                focus(&this.draft, w, cx);
-                                cx.notify()
-                            }))
-                    }),
-            );
-        let messages = col()
+    fn message_list(&self, compact: bool) -> impl IntoElement {
+        let translate_notices = i18n::english();
+        col()
             .id("messages")
-            .w_full()
-            .min_w_0()
+            .size_full()
             .overflow_y_scroll()
-            .flex_1()
-            .min_h_0()
             .track_scroll(&self.scroll)
             .px_5()
             .py_3()
@@ -1695,7 +1694,7 @@ impl Client {
                         .gap_3()
                         .flex_shrink_0()
                         .child(
-                            label(time.to_owned(), 12., DIM)
+                            label(time.clone(), 12., DIM)
                                 .font_family("Consolas")
                                 .pt(px(2.))
                                 .flex_shrink_0(),
@@ -1703,9 +1702,9 @@ impl Client {
                         .when(!notice, |s| {
                             s.child(
                                 label(
-                                    author.to_owned(),
+                                    author.clone(),
                                     13.,
-                                    if author == &self.prefs.nickname {
+                                    if author.as_ref() == self.prefs.nickname.as_str() {
                                         MINT
                                     } else {
                                         BLUE
@@ -1718,10 +1717,10 @@ impl Client {
                         })
                         .child(
                             label(
-                                if notice {
-                                    i18n::message(text)
+                                if notice && translate_notices {
+                                    i18n::message(text).into()
                                 } else {
-                                    text.to_owned()
+                                    text.clone()
                                 },
                                 13.,
                                 if notice { DIM } else { FG },
@@ -1730,7 +1729,77 @@ impl Client {
                             .min_w_0(),
                         )
                 },
-            ));
+            ))
+    }
+    fn chat(&self, width: Pixels, cx: &Ctx) -> Div {
+        let channel = match self.room() {
+            sonora::WAITING => None,
+            id => self.world.room(id),
+        }
+        .map(|r| (Target::Channel(r.id), "room", r.name.clone()));
+        let private = self
+            .private
+            .iter()
+            .map(|chat| (Target::Private(chat.key), "chat", chat.name.clone()));
+        let tabs = std::iter::once((Target::Server, "server", tr("服务器").to_owned()))
+            .chain(channel)
+            .chain(private);
+        let bar = row()
+            .id("tabs")
+            .w_full()
+            .min_w_0()
+            .overflow_x_scroll()
+            .h(px(42.))
+            .flex_shrink_0()
+            .px_3()
+            .bg(rgb(SIDE))
+            .children(tabs.enumerate().map(|(i, (target, img, name))| {
+                let selected = self.tab == target;
+                let color = if selected { BLUE } else { SECOND };
+                icon_row(img, color, aligned_label(name, 13., color).max_w(px(170.)))
+                    .id(("tab", i))
+                    .px_3()
+                    .h_full()
+                    .flex_shrink_0()
+                    .border_b_2()
+                    .border_color(rgb(if selected { BLUE } else { SIDE }))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(SURFACE)))
+                    .when(!selected && self.unread.contains(&target), |s| {
+                        s.child(dot(MINT))
+                    })
+                    .when(matches!(target, Target::Private(_)), |s| {
+                        s.child(
+                            row()
+                                .id(("close-tab", i))
+                                .size(px(17.))
+                                .justify_center()
+                                .hover(|s| s.bg(rgb(LINE)))
+                                .child(icon("close", 14., DIM))
+                                .on_click(cx.listener(move |this, _, w, cx| {
+                                    this.private
+                                        .retain(|chat| Target::Private(chat.key) != target);
+                                    if this.tab == target {
+                                        this.switch(this.room_tab(), w, cx)
+                                    }
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                })),
+                        )
+                    })
+                    .on_click(cx.listener(move |this, _, w, cx| {
+                        this.switch(target, w, cx);
+                        focus(&this.draft, w, cx);
+                        cx.notify()
+                    }))
+            }));
+        let messages = AnyView::from(self.messages.clone()).cached(
+            StyleRefinement::default()
+                .w_full()
+                .min_w_0()
+                .flex_1()
+                .min_h_0(),
+        );
         col()
             .w(width)
             .h_full()
@@ -1787,8 +1856,12 @@ impl Client {
                                 SECOND
                             },
                             move |this, w, cx| {
+                                if this.prefs.language == lang {
+                                    return;
+                                }
                                 this.prefs.language = lang;
                                 i18n::apply(lang);
+                                this.refresh_messages(cx);
                                 for (input, label) in &this.placeholders {
                                     input.update(cx, |state, cx| {
                                         state.set_placeholder(tr(label), w, cx)
@@ -1860,15 +1933,10 @@ impl Client {
         let label_width = px(52.);
         let gap = px(12.);
         let height = px(35.);
-        let (name, img, current, list) = if input {
-            (tr("输入设备"), "mic", &self.prefs.sound.input, &self.inputs)
+        let (name, img, current) = if input {
+            (tr("输入设备"), "mic", &self.prefs.sound.input)
         } else {
-            (
-                tr("输出设备"),
-                "phones",
-                &self.prefs.sound.output,
-                &self.outputs,
-            )
+            (tr("输出设备"), "phones", &self.prefs.sound.output)
         };
         let display = |v: &String| {
             if v.is_empty() {
@@ -1877,7 +1945,11 @@ impl Client {
                 v.clone()
             }
         };
-        let expanded = self.devices_open == Some(input);
+        let list = self
+            .devices_open
+            .as_ref()
+            .filter(|(kind, _)| *kind == input);
+        let expanded = list.is_some();
         row()
             .relative()
             .h(height)
@@ -1902,21 +1974,12 @@ impl Client {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |t, _, _, cx| {
-                            if expanded {
-                                t.devices_open = None
-                            } else {
-                                if input {
-                                    t.inputs = audio::names(true)
-                                } else {
-                                    t.outputs = audio::names(false)
-                                }
-                                t.devices_open = Some(input);
-                            }
+                            t.devices_open = (!expanded).then(|| (input, audio::names(input)));
                             cx.notify()
                         }),
                     ),
             )
-            .when(expanded, |s| {
+            .when_some(list, |s, (_, list)| {
                 // Keep the list attached to the field, above the scrollable page.
                 s.child(deferred(
                     col()
@@ -1960,7 +2023,17 @@ impl Client {
                                 )
                                 .when(device == current, |s| s.child(icon("check", 15., BLUE)))
                                 .on_click(cx.listener(move |t, _, _, cx| {
-                                    t.set_device(input, value.clone());
+                                    let selected = if input {
+                                        &mut t.prefs.sound.input
+                                    } else {
+                                        &mut t.prefs.sound.output
+                                    };
+                                    if selected != &value {
+                                        selected.clone_from(&value);
+                                        t.devices_changed();
+                                    } else {
+                                        t.devices_open = None;
+                                    }
                                     cx.notify()
                                 }))
                         })),
@@ -2027,15 +2100,7 @@ impl Client {
     fn voice_settings(&self, cx: &Ctx) -> Div {
         let sound = &self.prefs.sound;
         let mode = sound.mode;
-        let (level, device_errors) = self
-            .link
-            .as_ref()
-            .map(|l| &l.controls)
-            .or_else(|| self.test.as_ref().map(|t| &t.controls))
-            .map_or((-90, Default::default()), |ctl| {
-                let state = ctl.lock().unwrap();
-                (state.level, state.device_errors.clone())
-            });
+        let (level, device_errors) = &self.voice_readout;
         col()
             .gap_3()
             .child(self.device_row(true, cx))
@@ -2080,7 +2145,7 @@ impl Client {
                                     div()
                                         .h_full()
                                         .rounded_full()
-                                        .w(relative(((level + 70) as f32 / 70.).clamp(0., 1.)))
+                                        .w(relative(((*level + 70) as f32 / 70.).clamp(0., 1.)))
                                         .bg(rgb(MINT)),
                                 ),
                             ),
@@ -2088,9 +2153,9 @@ impl Client {
             )
             .children(
                 device_errors
-                    .into_iter()
+                    .iter()
                     .flatten()
-                    .map(|error| label(i18n::message(&error), 12., RED)),
+                    .map(|error| label(i18n::message(error), 12., RED)),
             )
             .when(!self.audio_error.is_empty(), |s| {
                 s.child(label(i18n::message(&self.audio_error), 12., RED))
@@ -2113,8 +2178,7 @@ impl Client {
                                     if mode == value { ACCENT } else { SECOND },
                                     move |t, _, _| {
                                         t.end_binding();
-                                        t.prefs.sound.mode = value;
-                                        t.sync_sound(false)
+                                        t.set_voice_mode(value)
                                     },
                                 )
                                 .when(i18n::english(), Styled::px_1)
@@ -2148,8 +2212,7 @@ impl Client {
                         .child(label(tr("激活阈值"), 13., SECOND))
                         .child(spacer())
                         .child(button(cx, "down", "minus", "", SECOND, |t, _, _| {
-                            t.prefs.sound.threshold = (t.prefs.sound.threshold - 1).max(-70);
-                            t.sync_sound(false)
+                            t.adjust_threshold(-1)
                         }))
                         .child(
                             label(format!("{} dB", sound.threshold), 13., FG)
@@ -2157,8 +2220,7 @@ impl Client {
                                 .text_center(),
                         )
                         .child(button(cx, "up", "plus", "", SECOND, |t, _, _| {
-                            t.prefs.sound.threshold = (t.prefs.sound.threshold + 1).min(-10);
-                            t.sync_sound(false)
+                            t.adjust_threshold(1)
                         })),
                 )
             })
@@ -2245,8 +2307,27 @@ impl Client {
                 s.child(label(i18n::message(&self.validation), 13., RED))
             })
     }
-    fn volume_control(&self, id: Id, cx: &Ctx) -> Div {
-        let percent = self.member_volume(id);
+    fn set_voice_mode(&mut self, mode: Mode) {
+        if self.prefs.sound.mode != mode {
+            self.prefs.sound.mode = mode;
+            self.sync_sound();
+        }
+    }
+    fn set_member_volume(
+        &mut self,
+        id: Id,
+        edit: impl FnOnce(&mut MemberVolume),
+        w: &mut Window,
+        cx: &mut Ctx,
+    ) {
+        let Some(level) = self.change_volume(id, edit) else {
+            return;
+        };
+        self.volume_slider
+            .update(cx, |s, cx| s.set_value(level as f32, w, cx));
+        cx.notify();
+    }
+    fn volume_control(&self, id: Id, percent: u16, cx: &Ctx) -> Div {
         let preset = |level: u16| {
             label(format!("{level}%"), 12., BLUE)
                 .id(("member-volume-preset", level as usize))
@@ -2254,10 +2335,7 @@ impl Client {
                 .rounded_md()
                 .hover(|s| s.bg(rgb(SEL)))
                 .on_click(cx.listener(move |this, _, w, cx| {
-                    this.change_volume(id, |v| v.set(level));
-                    this.volume_slider
-                        .update(cx, |s, cx| s.set_value(level as f32, w, cx));
-                    cx.notify();
+                    this.set_member_volume(id, |v| v.set(level), w, cx);
                 }))
         };
         col()
@@ -2272,14 +2350,13 @@ impl Client {
                     return;
                 }
                 cx.stop_propagation();
-                let level = this
-                    .member_volume(id)
-                    .saturating_add_signed(if dy > 0. { 1 } else { -1 })
-                    .min(MemberVolume::MAX);
-                this.change_volume(id, |v| v.set(level));
-                this.volume_slider
-                    .update(cx, |s, cx| s.set_value(level as f32, w, cx));
-                cx.notify();
+                let step = if dy > 0. { 1 } else { -1 };
+                this.set_member_volume(
+                    id,
+                    |v| v.set(v.percent().saturating_add_signed(step)),
+                    w,
+                    cx,
+                );
             }))
             .child(
                 row()
@@ -2367,11 +2444,15 @@ impl Client {
                     .h(px(32.)),
                 );
         }
-        if let Pick::Person(id) = self.selected
+        let blocked = if let Pick::Person(id) = self.selected
             && id != self.id
         {
-            menu = menu.w(px(246.)).child(self.volume_control(id, cx));
-        }
+            let percent = self.member_volume(id);
+            menu = menu.w(px(246.)).child(self.volume_control(id, percent, cx));
+            percent == 0
+        } else {
+            false
+        };
         let mut entry =
             |img, text, color, action: fn(&mut Client, Id, &mut Window, &mut Ctx), id: Id| {
                 let item = button(cx, text, img, text, color, move |this, w, cx| {
@@ -2385,23 +2466,16 @@ impl Client {
         match self.selected {
             Pick::Room(id) => {
                 entry("room", tr("加入频道"), BLUE, Self::join, id);
+                let closed = self.collapsed.contains(&id);
                 entry(
-                    if self.collapsed.contains(&id) {
-                        "down"
-                    } else {
-                        "up"
-                    },
-                    if self.collapsed.contains(&id) {
+                    if closed { "down" } else { "up" },
+                    if closed {
                         tr("展开频道")
                     } else {
                         tr("折叠频道")
                     },
                     SECOND,
-                    |t, i, _, _| {
-                        if !t.collapsed.remove(&i) {
-                            t.collapsed.insert(i);
-                        }
-                    },
+                    |t, i, _, _| t.toggle_collapsed(i),
                     id,
                 );
                 if self.is_admin() {
@@ -2462,13 +2536,15 @@ impl Client {
                 entry("chat", tr("发起私聊"), BLUE, Self::chat_with, id);
                 entry(
                     "blocked",
-                    if self.member_volume(id) == 0 {
+                    if blocked {
                         tr("取消屏蔽")
                     } else {
                         tr("屏蔽语音")
                     },
                     SECOND,
-                    |t, i, _, _| t.change_volume(i, MemberVolume::toggle_block),
+                    |t, i, _, _| {
+                        t.change_volume(i, MemberVolume::toggle_block);
+                    },
                     id,
                 );
                 if self.is_admin() {
@@ -2584,8 +2660,7 @@ impl Client {
                             })
                             .when(selected, |s| s.child(icon("check", 15., BLUE)))
                             .on_click(cx.listener(move |t, _, w, c| {
-                                t.prefs.sound.mode = mode;
-                                t.sync_sound(false);
+                                t.set_voice_mode(mode);
                                 t.close_panel(w);
                                 c.notify()
                             }))
@@ -2632,6 +2707,7 @@ impl Client {
                     })
                     .children(self.prefs.bookmarks.iter().enumerate().map(|(i, b)| {
                         let host = b.address.clone();
+                        let name = SharedString::from(b.name.clone());
                         let connected = self.id != 0 && host == self.prefs.address;
                         row()
                             .flex_shrink_0()
@@ -2654,10 +2730,10 @@ impl Client {
                                         ),
                                     )
                                     .child(
-                                        aligned_title(b.name.clone(), 14.)
+                                        aligned_title(name.clone(), 14.)
                                             .flex_1()
                                             .id(("bookmark-name", i))
-                                            .tooltip(name_tooltip(&b.name)),
+                                            .tooltip(name_tooltip(name)),
                                     )
                                     .when(connected, |s| s.child(pill(tr("已连接"), MINT)))
                                     .when(self.prefs.auto_connect.as_ref() == Some(&host), |s| {
@@ -2896,12 +2972,7 @@ impl Client {
                     .overflow_y_scroll()
                     .gap_1()
                     .children(
-                        self.world
-                            .rooms
-                            .iter()
-                            .filter(|r| {
-                                !r.locked && self.world.user(i).is_some_and(|u| u.room != r.id)
-                            })
+                        self.move_destinations(i)
                             .map(|r| {
                                 let id = r.id;
                                 button(
@@ -3028,9 +3099,31 @@ impl Client {
             )
     }
 }
+// Keep scrolling and chat layout independent of avatar and speaking animation frames.
+pub(super) struct Messages(pub(super) WeakEntity<Client>);
+
+impl Render for Messages {
+    fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(client) = self.0.upgrade() else {
+            return div().into_any_element();
+        };
+        client
+            .read(cx)
+            .message_list(w.viewport_size().width < px(COMPACT_WIDTH))
+            .into_any_element()
+    }
+}
+
 impl Render for Client {
     fn render(&mut self, w: &mut Window, cx: &mut Ctx) -> impl IntoElement {
         self.avatars.animate(w);
+        if !self.speaking.is_empty() {
+            let phase = (self.snapshot_at.elapsed().as_millis() % 800) as f32
+                * std::f32::consts::TAU
+                / 800.;
+            self.wave_heights =
+                std::array::from_fn(|i| 0.55 + 0.35 * (phase + i as f32 * 1.5).sin());
+        }
         let width = w.viewport_size().width;
         let compact = width < px(COMPACT_WIDTH);
         col()
@@ -3113,6 +3206,68 @@ mod tests {
     use sonora::{State, User};
 
     #[test]
+    fn watch_only_other_members_with_visible_details() {
+        use super::{COMPACT_WIDTH, Panel, Pick, watched_member};
+        use gpui::px;
+        let other = Pick::Person(2);
+        let details = Some(Panel::Details);
+        assert_eq!(watched_member(px(400.), None, other, 1), None);
+        assert_eq!(watched_member(px(400.), details, other, 1), Some(2));
+        assert_eq!(
+            watched_member(px(400.), Some(Panel::Avatar(2)), other, 1),
+            None
+        );
+        let wide = px(COMPACT_WIDTH);
+        assert_eq!(watched_member(wide, None, other, 1), Some(2));
+        assert_eq!(watched_member(wide, details, Pick::Person(1), 1), None);
+        assert_eq!(watched_member(wide, None, Pick::Room(2), 1), None);
+    }
+
+    #[test]
+    fn refresh_only_visible_clocks_and_selected_member_metrics() {
+        use super::{Pick, connection_changed};
+        let before = sonora::Network {
+            id: 2,
+            seconds: 7,
+            ..Default::default()
+        };
+        let mut after = before;
+        after.quality.ms = Some(28);
+        let refresh = |details| connection_changed(details, 1, true, Some(before), Some(after));
+        assert!(!refresh(None));
+        assert!(!refresh(Some(Pick::Room(2))));
+        assert!(!refresh(Some(Pick::Person(3))));
+        for pick in [Pick::Server, Pick::None, Pick::Person(1), Pick::Person(2)] {
+            assert!(refresh(Some(pick)));
+            assert!(!connection_changed(
+                Some(pick),
+                1,
+                false,
+                Some(before),
+                Some(before)
+            ));
+        }
+        let other = Some(Pick::Person(2));
+        assert!(connection_changed(
+            other,
+            1,
+            false,
+            Some(before),
+            Some(after)
+        ));
+        after = before;
+        after.seconds += 1;
+        assert!(connection_changed(
+            other,
+            1,
+            false,
+            Some(before),
+            Some(after)
+        ));
+        assert!(connection_changed(other, 1, false, Some(before), None));
+    }
+
+    #[test]
     fn delay_and_loss_have_independent_thresholds_and_placeholders() {
         use super::{DIM, GOLD, MINT, RED, quality_colors, quality_text};
         use sonora::Quality;
@@ -3132,6 +3287,62 @@ mod tests {
         });
         assert_eq!(valid.0, "0 ms");
         assert!(valid.1.ends_with(" 0.0%"));
+    }
+
+    #[test]
+    fn tree_cache_distinguishes_structure_from_display_updates() {
+        use sonora::{Change, Room};
+        let mut state = State::default();
+        let mut room = Room {
+            id: 1,
+            name: "Lobby".into(),
+            parent: None,
+            topic: String::new(),
+            limit: 0,
+            locked: false,
+            bitrate: sonora::DEFAULT_BITRATE,
+        };
+        assert!(TreeIndex::affected_by(
+            &state,
+            &Change::RoomSaved(room.clone())
+        ));
+        state.rooms.push(room.clone());
+        room.name = "New name".into();
+        let update = Change::RoomSaved(room.clone());
+        let mut tree = TreeIndex::new(&state, 8);
+        assert!(!TreeIndex::affected_by(&state, &update));
+        state.apply(update).unwrap();
+        assert_eq!(state.rooms[tree.rooms[&None][0]].name, "New name");
+        room.parent = Some(2);
+        for change in [
+            Change::RoomSaved(room),
+            Change::RoomDeleted(1),
+            Change::RoomReordered {
+                id: 1,
+                target: 2,
+                after: false,
+            },
+            Change::Moved {
+                id: 8,
+                room: 1,
+                bitrate: 64,
+            },
+            Change::Left(8),
+        ] {
+            assert!(TreeIndex::affected_by(&state, &change));
+        }
+        assert!(!TreeIndex::affected_by(
+            &state,
+            &Change::Status {
+                id: 8,
+                muted: true,
+                deaf: false
+            }
+        ));
+        tree.set_blocked(8, true);
+        assert!(tree.blocked.contains(&8));
+        tree.set_blocked(8, false);
+        assert!(tree.blocked.is_empty());
     }
 
     #[test]
@@ -3164,26 +3375,32 @@ mod tests {
         let tree = TreeIndex::new(&state, 8);
         assert_eq!((tree.current, tree.admin), (4, true));
         assert_eq!(
-            tree.rooms[&None].iter().map(|r| r.id).collect::<Vec<_>>(),
+            tree.rooms[&None]
+                .iter()
+                .map(|&i| state.rooms[i].id)
+                .collect::<Vec<_>>(),
             [9, 1]
         );
         assert_eq!(
             tree.rooms[&Some(9)]
                 .iter()
-                .map(|r| r.id)
+                .map(|&i| state.rooms[i].id)
                 .collect::<Vec<_>>(),
             [4, 2]
         );
         assert_eq!(
-            tree.members[&4].iter().map(|u| u.id).collect::<Vec<_>>(),
+            tree.members[&4]
+                .iter()
+                .map(|&i| state.users[i].id)
+                .collect::<Vec<_>>(),
             [8, 3]
         );
-        assert_eq!(tree.members[&0][0].id, 7);
+        assert_eq!(state.users[tree.members[&0][0]].id, 7);
         sonora::reorder_rooms(&mut state.rooms, 2, 4, false).unwrap();
         state.users[0].room = 0;
         let tree = TreeIndex::new(&state, 8);
         assert_eq!(tree.current, 0);
-        assert_eq!(tree.rooms[&Some(9)][0].id, 2);
-        assert_eq!(tree.members[&4][0].id, 3);
+        assert_eq!(state.rooms[tree.rooms[&Some(9)][0]].id, 2);
+        assert_eq!(state.users[tree.members[&4][0]].id, 3);
     }
 }

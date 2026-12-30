@@ -1,4 +1,4 @@
-//! `cargo dist` prepares the next patch release. Run the example directly to rebuild.
+//! `cargo dist` builds portable archives for the current package version.
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use std::{
@@ -42,63 +42,6 @@ fn cargo(subcommand: &str) -> Command {
     let mut cmd = Command::new(env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
     cmd.args([subcommand, "--locked"]);
     cmd
-}
-
-fn prepare_version(current: &str) -> Result<String> {
-    let Some(arg) = env::args().nth(1) else {
-        return Ok(current.into());
-    };
-    ensure!(arg == "--next", "Unexpected argument: {arg}");
-    let (series, patch) = current
-        .rsplit_once('.')
-        .context("Expected major.minor.patch")?;
-    let tags = String::from_utf8(output(Command::new("git").args([
-        "tag",
-        "--list",
-        &format!("v{series}.*"),
-    ]))?)?;
-    let latest = tags
-        .lines()
-        .filter_map(|tag| tag.rsplit_once('.')?.1.parse::<u32>().ok())
-        .max()
-        .context("Missing release tags for this series. Run git fetch --tags first.")?;
-    // Retry a failed build with the same version until it has a release tag.
-    if patch.parse::<u32>()? > latest {
-        return Ok(current.into());
-    }
-    let next = format!(
-        "{series}.{}",
-        latest.checked_add(1).context("Patch overflow")?
-    );
-    let mut edits = Vec::new();
-    for file in [
-        "Cargo.toml",
-        "Cargo.lock",
-        "README.md",
-        "README.en.md",
-        "docs/guide.md",
-    ] {
-        let text = fs::read_to_string(file)?;
-        let updated = match file {
-            "Cargo.toml" | "Cargo.lock" => {
-                // Dependencies can have the same version as Sonora.
-                let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
-                let package = |v: &str| format!("name = \"sonora\"{newline}version = \"{v}\"");
-                text.replacen(&package(current), &package(&next), 1)
-            }
-            _ => text.replace(current, &next),
-        };
-        ensure!(
-            text != updated,
-            "Missing Sonora version {current} in {file}"
-        );
-        edits.push((file, updated));
-    }
-    for (file, text) in edits {
-        fs::write(file, text)?;
-    }
-    println!("Sonora {current} -> {next}");
-    Ok(next)
 }
 
 fn notices(packages: Vec<Package>, version: &str) -> Result<String> {
@@ -185,7 +128,7 @@ fn notices(packages: Vec<Package>, version: &str) -> Result<String> {
 
 fn main() -> Result<()> {
     env::set_current_dir(env!("CARGO_MANIFEST_DIR"))?;
-    let version = prepare_version(env!("CARGO_PKG_VERSION"))?;
+    let version = env!("CARGO_PKG_VERSION");
     run(cargo("run").args(["--release", "--example", "icons"]))?;
     let metadata: Metadata = serde_json::from_slice(&output(cargo("metadata").args([
         "--format-version",
@@ -193,9 +136,12 @@ fn main() -> Result<()> {
         "--filter-platform",
         "x86_64-pc-windows-msvc",
     ]))?)?;
-    let licenses = notices(metadata.packages, &version)?;
+    let licenses = notices(metadata.packages, version)?;
     fs::create_dir_all("target")?;
-    fs::write("target/sonora-licenses.txt", &licenses)?;
+    let notices_path = Path::new("target/sonora-licenses.txt");
+    if fs::read(notices_path).ok().as_deref() != Some(licenses.as_bytes()) {
+        fs::write(notices_path, &licenses)?;
+    }
     run(cargo("test")
         .args(["--release", "--lib", "--bins"])
         .env("SONORA_PACKAGED", "1"))?;

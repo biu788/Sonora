@@ -8,7 +8,7 @@ use image::{
     },
     imageops::{self, FilterType},
 };
-use sonora::avatar::{MAX_BYTES, SIDE};
+use sonora::avatar::{MAX_BYTES, SIDE, valid_dimensions};
 use std::{io::Cursor, path::Path, sync::Arc, time::Duration};
 
 pub(crate) const FRAME: f32 = 244.;
@@ -24,7 +24,10 @@ pub(crate) struct Picture {
     ends: Vec<Duration>,
 }
 
-fn tree_texture(pixels: &RgbaImage) -> RgbaImage {
+fn tree_texture(pixels: &RgbaImage, opaque: bool) -> RgbaImage {
+    if opaque {
+        return imageops::resize(pixels, TREE_TEXTURE, TREE_TEXTURE, FilterType::Lanczos3);
+    }
     // Filter premultiplied colors so transparent corners don't create dark halos.
     let mut source = pixels.clone();
     for p in source.pixels_mut() {
@@ -124,27 +127,43 @@ impl Crop {
     }
 }
 
-fn frames(data: &[u8]) -> Result<image::Frames<'_>> {
+fn frames(data: &[u8], stored: bool) -> Result<image::Frames<'_>> {
     ensure!(
         !data.is_empty() && data.len() <= MAX_BYTES,
         "请选择 5 MB 以内的图片"
     );
     let cursor = Cursor::new(data);
     let format = image::guess_format(data).context("无法识别图片格式")?;
+    // Check stored images before allocating pixels. Source files can be larger.
+    let check = |dimensions| -> Result<()> {
+        ensure!(!stored || valid_dimensions(dimensions), "头像尺寸无效");
+        Ok(())
+    };
     match format {
-        ImageFormat::Gif => return Ok(GifDecoder::new(cursor)?.into_frames()),
+        ImageFormat::Gif => {
+            let gif = GifDecoder::new(cursor)?;
+            check(gif.dimensions())?;
+            return Ok(gif.into_frames());
+        }
         ImageFormat::WebP => {
-            let webp = WebPDecoder::new(cursor.clone())?;
+            let webp = WebPDecoder::new(cursor)?;
+            check(webp.dimensions())?;
             if webp.has_animation() {
                 return Ok(webp.into_frames());
             }
+            return still_frame(webp);
         }
         ImageFormat::Jpeg | ImageFormat::Png => (),
         _ => anyhow::bail!("请选择 PNG、JPG、WebP 或 GIF"),
     }
     let mut reader = ImageReader::with_format(cursor, format);
     reader.no_limits();
-    let mut decoder = reader.into_decoder()?;
+    let decoder = reader.into_decoder()?;
+    check(decoder.dimensions())?;
+    still_frame(decoder)
+}
+
+fn still_frame(mut decoder: impl ImageDecoder) -> Result<image::Frames<'static>> {
     let orientation = decoder.orientation().ok();
     let mut picture = DynamicImage::from_decoder(decoder)?;
     if let Some(value) = orientation {
@@ -156,25 +175,19 @@ fn frames(data: &[u8]) -> Result<image::Frames<'_>> {
 }
 
 pub(crate) fn decode(data: &[u8], preview: bool) -> Result<(Picture, (u32, u32))> {
-    if !preview {
-        let (w, h) = ImageReader::new(Cursor::new(data))
-            .with_guessed_format()?
-            .into_dimensions()?;
-        ensure!(w == h && (1..=SIDE).contains(&w), "头像尺寸无效");
-    }
     let mut output = Vec::new();
     let mut tree = Vec::new();
     let mut ends = Vec::new();
     let mut duration = Duration::ZERO;
     let mut size = (0, 0);
-    for frame in frames(data)? {
+    for frame in frames(data, !preview)? {
         let frame = frame?;
         let delay = frame.delay();
         let mut pixels = frame.into_buffer();
         size = pixels.dimensions();
         ensure!(size.0 > 0 && size.1 > 0, "图片为空");
         if !preview {
-            ensure!(size.0 == size.1 && size.0 <= SIDE, "头像尺寸无效");
+            ensure!(valid_dimensions(size), "头像尺寸无效");
         } else if size.0.max(size.1) > 1024 {
             let factor = 1024. / size.0.max(size.1) as f32;
             pixels = imageops::resize(
@@ -184,11 +197,18 @@ pub(crate) fn decode(data: &[u8], preview: bool) -> Result<(Picture, (u32, u32))
                 FilterType::Triangle,
             );
         }
+        let mut opaque = true;
         for pixel in pixels.pixels_mut() {
+            opaque &= pixel[3] == 255;
             pixel.0.swap(0, 2);
         }
         if !preview && size.0 > TREE_TEXTURE {
-            tree.push(Frame::from_parts(tree_texture(&pixels), 0, 0, delay));
+            tree.push(Frame::from_parts(
+                tree_texture(&pixels, opaque),
+                0,
+                0,
+                delay,
+            ));
         }
         duration += Duration::from(delay);
         ends.push(duration);
@@ -229,7 +249,7 @@ pub(crate) fn export(
 ) -> Result<Vec<u8>> {
     let mut output = SIDE.min(crop.side(size).round() as u32);
     if !animated {
-        let frame = frames(data)?.next().context("图片为空")??;
+        let frame = frames(data, false)?.next().context("图片为空")??;
         let mut bytes = Cursor::new(Vec::new());
         crop.pixels(frame.buffer(), output, round)
             .write_to(&mut bytes, ImageFormat::Png)?;
@@ -242,7 +262,7 @@ pub(crate) fn export(
         {
             let mut writer = GifEncoder::new_with_speed(&mut bytes, 15);
             writer.set_repeat(Repeat::Infinite)?;
-            for frame in frames(data)? {
+            for frame in frames(data, false)? {
                 let frame = frame?;
                 let pixels = crop.pixels(frame.buffer(), output, round);
                 writer.encode_frame(Frame::from_parts(pixels, 0, 0, frame.delay()))?;
@@ -260,6 +280,14 @@ pub(crate) fn export(
 mod tests {
     use super::*;
     use image::{Delay, Rgba};
+
+    #[test]
+    fn opaque_thumbnail_matches_alpha_filtered_pixels() {
+        let pixels = RgbaImage::from_fn(SIDE, SIDE, |x, y| {
+            Rgba([x as u8, y as u8, (x ^ y) as u8, 255])
+        });
+        assert_eq!(tree_texture(&pixels, true), tree_texture(&pixels, false));
+    }
 
     #[test]
     fn crop_and_export_keep_visible_region_and_remove_private_corners() -> Result<()> {
@@ -360,8 +388,8 @@ mod tests {
             assert!(decode(bytes.get_ref(), false).is_err());
             assert!(sonora::avatar::validate(bytes.get_ref()).is_err());
         }
-        assert!(frames(&vec![0; MAX_BYTES + 1]).is_err());
-        assert!(frames(b"bad").is_err());
+        assert!(frames(&vec![0; MAX_BYTES + 1], false).is_err());
+        assert!(frames(b"bad", false).is_err());
         Ok(())
     }
 }

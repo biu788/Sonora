@@ -417,7 +417,7 @@ pub(super) fn message(text: &str) -> String {
     } else {
         (text, "")
     };
-    let mut body = body.to_owned();
+    let mut body = std::borrow::Cow::Borrowed(body);
     for (zh, en) in [
         ("消息发送失败：", "Message rejected: "),
         ("无法保存设置：", "Save failed: "),
@@ -436,10 +436,19 @@ pub(super) fn message(text: &str) -> String {
         ("播放设备异常：", "Output error: "),
         ("配置文件格式错误 ", "Invalid configuration file "),
     ] {
-        body = body.replace(zh, en);
+        if body.contains(zh) {
+            body = std::borrow::Cow::Owned(body.replace(zh, en));
+        }
     }
-    let parts = body.split(": ").map(translate).collect::<Vec<_>>();
-    parts.join(": ") + suffix
+    let mut result = String::with_capacity(body.len() + suffix.len());
+    for (i, part) in body.split(": ").enumerate() {
+        if i != 0 {
+            result.push_str(": ");
+        }
+        result.push_str(translate(part));
+    }
+    result.push_str(suffix);
+    result
 }
 
 #[cfg(test)]
@@ -457,6 +466,11 @@ mod tests {
             "Message rejected: Recipient offline"
         );
         assert_eq!(message("昵称 进入了 服务器"), "昵称 joined 服务器");
+        assert_eq!(
+            message("麦克风：录音设备异常：USB: timeout，正在自动重试"),
+            "Microphone: Input error: USB: timeout. Retrying automatically."
+        );
+        assert_eq!(message("USB: Device 1"), "USB: Device 1");
         ACTIVE.set(Language::Chinese);
         assert_eq!(message("昵称 进入了 服务器"), "昵称 进入了 服务器");
     }

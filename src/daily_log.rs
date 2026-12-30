@@ -1,6 +1,7 @@
 //! Both applications use the same plain-text format and rotate by event time.
-use chrono::{DateTime, FixedOffset};
+use chrono::{DateTime, FixedOffset, NaiveDate};
 use std::{
+    fs::{File, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
     sync::{
@@ -25,8 +26,10 @@ impl LogWriter {
         let failed = Arc::new(AtomicBool::new(false));
         let error = failed.clone();
         let worker = thread::spawn(move || {
+            let mut current = None;
             for (time, line) in entries {
-                if write_log(&dir, time, &line).is_err() {
+                if append(&mut current, &dir, time, &line).is_err() {
+                    current = None;
                     error.store(true, Ordering::Relaxed);
                 }
             }
@@ -65,16 +68,31 @@ impl Drop for LogWriter {
 }
 
 pub fn write_log(dir: &Path, now: DateTime<FixedOffset>, msg: &str) -> std::io::Result<()> {
-    std::fs::create_dir_all(dir)?;
-    let path = dir.join(now.format("%Y-%m-%d.log").to_string());
-    let mut f = std::fs::OpenOptions::new()
-        .append(true)
-        .create(true)
-        .open(path)?;
-    writeln!(
-        f,
-        "{}  {}",
-        now.format("%Y-%m-%d %H:%M:%S %:z"),
-        msg.replace(['\r', '\n'], " ")
-    )
+    append(&mut None, dir, now, msg)
+}
+
+fn append(
+    current: &mut Option<(NaiveDate, File)>,
+    dir: &Path,
+    now: DateTime<FixedOffset>,
+    msg: &str,
+) -> std::io::Result<()> {
+    let day = now.date_naive();
+    let file = match current {
+        Some((date, file)) if *date == day => file,
+        _ => {
+            std::fs::create_dir_all(dir)?;
+            let path = dir.join(format!("{day}.log"));
+            let file = OpenOptions::new().append(true).create(true).open(path)?;
+            &mut current.insert((day, file)).1
+        }
+    };
+    let sanitized;
+    let line = if msg.contains(['\r', '\n']) {
+        sanitized = msg.replace(['\r', '\n'], " ");
+        &sanitized
+    } else {
+        msg
+    };
+    writeln!(file, "{}  {}", now.format("%Y-%m-%d %H:%M:%S %:z"), line)
 }

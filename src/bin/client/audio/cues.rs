@@ -1,7 +1,6 @@
 use super::{Mixer, playback};
-use sonora::{Id, State, WAITING};
+use sonora::{Change, Id, State, WAITING};
 use std::{
-    cmp::Ordering,
     collections::VecDeque,
     f32::consts::TAU,
     sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender},
@@ -19,28 +18,36 @@ pub(crate) enum Cue {
     PrivateMessage,
 }
 
-// Preserve only the listener's room and occupancy while applying a delta in place.
-pub(crate) fn membership(state: &State, me: Id) -> Option<(Id, usize)> {
-    let room = state.user(me)?.room;
-    Some((room, state.count(room)))
-}
+// Decide from the pre-change state, but play only once the delta is accepted.
 pub(crate) fn change_cue(
-    before: Option<(Id, usize)>,
-    after: Option<(Id, usize)>,
+    state: &State,
+    me: Id,
+    current: Id,
+    change: &Change,
     deaf: bool,
 ) -> Option<Cue> {
-    let (from, old_count) = before?;
-    let (to, count) = after?;
-    if from != to {
-        return Some(if to == WAITING { Cue::Leave } else { Cue::Join });
-    }
-    if deaf || to == WAITING {
-        return None;
-    }
-    match count.cmp(&old_count) {
-        Ordering::Greater => Some(Cue::Join),
-        Ordering::Less => Some(Cue::Leave),
-        Ordering::Equal => None,
+    match *change {
+        Change::RoomDeleted(id) if id == current && current != WAITING => Some(Cue::Leave),
+        Change::Moved { id, room, .. } if id == me && current != room => Some(if room == WAITING {
+            Cue::Leave
+        } else {
+            Cue::Join
+        }),
+        _ if deaf || current == WAITING => None,
+        Change::Moved { id, room, .. } => {
+            let previous = state.user(id)?.room;
+            if previous == room {
+                None
+            } else if room == current {
+                Some(Cue::Join)
+            } else if previous == current {
+                Some(Cue::Leave)
+            } else {
+                None
+            }
+        }
+        Change::Left(id) if id != me && state.user(id)?.room == current => Some(Cue::Leave),
+        _ => None,
     }
 }
 
@@ -152,8 +159,20 @@ mod tests {
     use super::*;
     use sonora::User;
 
-    fn channel_change(before: &State, after: &State, me: Id, deaf: bool) -> Option<Cue> {
-        change_cue(membership(before, me), membership(after, me), deaf)
+    fn moved(id: Id, room: Id) -> Change {
+        Change::Moved {
+            id,
+            room,
+            bitrate: if room == WAITING {
+                0
+            } else {
+                sonora::DEFAULT_BITRATE
+            },
+        }
+    }
+
+    fn hear(state: &State, me: Id, change: &Change, deaf: bool) -> Option<Cue> {
+        change_cue(state, me, state.user(me)?.room, change, deaf)
     }
 
     fn members(rooms: &[Id]) -> State {
@@ -181,34 +200,54 @@ mod tests {
     #[test]
     fn switching_channels_notifies_each_side_once() {
         let before = members(&[1, 1, 2, 3, WAITING]);
-        let after = members(&[2, 1, 2, 3, WAITING]);
-        let hear = |me| channel_change(&before, &after, me, false);
-        assert_eq!(hear(1), Some(Cue::Join));
-        assert_eq!(hear(2), Some(Cue::Leave));
-        assert_eq!(hear(3), Some(Cue::Join));
-        assert_eq!(hear(4), None);
-        assert_eq!(hear(5), None);
-        assert_eq!(channel_change(&before, &after, 2, true), None);
-        assert_eq!(channel_change(&before, &after, 3, true), None);
+        let change = moved(1, 2);
+        for (me, expected) in [
+            (1, Some(Cue::Join)),
+            (2, Some(Cue::Leave)),
+            (3, Some(Cue::Join)),
+            (4, None),
+            (5, None),
+        ] {
+            assert_eq!(hear(&before, me, &change, false), expected);
+        }
+        assert_eq!(hear(&before, 2, &change, true), None);
+        assert_eq!(hear(&before, 3, &change, true), None);
+        assert_eq!(hear(&before, 1, &change, true), Some(Cue::Join));
     }
 
     #[test]
     fn only_confirmed_membership_changes_play() {
         let lobby = members(&[1, WAITING]);
         let joined = members(&[1, 1]);
-        let alone = members(&[1]);
         for me in [1, 2] {
-            assert_eq!(channel_change(&lobby, &joined, me, false), Some(Cue::Join));
-            assert_eq!(channel_change(&joined, &lobby, me, false), Some(Cue::Leave));
+            assert_eq!(hear(&lobby, me, &moved(2, 1), false), Some(Cue::Join));
+            assert_eq!(
+                hear(&joined, me, &moved(2, WAITING), false),
+                Some(Cue::Leave)
+            );
         }
-        assert_eq!(channel_change(&joined, &alone, 1, false), Some(Cue::Leave));
-        assert_eq!(channel_change(&alone, &lobby, 1, false), None);
-        assert_eq!(channel_change(&State::default(), &lobby, 2, false), None);
-        let mut update = joined.clone();
-        update.users[1].muted = true;
-        update.users[1].deaf = true;
-        assert_eq!(channel_change(&joined, &update, 1, false), None);
-        assert_eq!(channel_change(&joined, &joined, 2, false), None);
+        assert_eq!(hear(&joined, 1, &Change::Left(2), false), Some(Cue::Leave));
+        assert_eq!(hear(&lobby, 1, &Change::Left(2), false), None);
+        assert_eq!(
+            hear(&joined, 1, &Change::RoomDeleted(1), true),
+            Some(Cue::Leave)
+        );
+        assert_eq!(hear(&joined, 1, &Change::RoomDeleted(2), false), None);
+        assert_eq!(hear(&joined, 1, &moved(2, 1), false), None);
+        assert_eq!(
+            hear(
+                &joined,
+                1,
+                &Change::Status {
+                    id: 2,
+                    muted: true,
+                    deaf: true
+                },
+                false
+            ),
+            None
+        );
+        assert_eq!(hear(&joined, 2, &moved(2, 1), false), None);
     }
 
     #[test]

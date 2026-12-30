@@ -45,25 +45,13 @@ pub(super) fn error(message: &str) {
     }
 }
 fn icon(hwnd: HWND, op: u32) -> bool {
-    unsafe {
-        let mut data = NOTIFYICONDATAW {
-            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
-            hWnd: hwnd,
-            uID: 1,
-            uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
-            uCallbackMessage: CALLBACK,
-            hIcon: sonora::windows_icon::tray_icon(),
-            ..Default::default()
-        };
-        let tip = wide(&format!(
-            "{} · UDP {} · {}",
-            text("Sonora 服务器", "Sonora Server"),
-            PORT.get().copied().unwrap_or_default(),
-            text("运行中", "Running")
-        ));
-        data.szTip[..tip.len()].copy_from_slice(&tip);
-        Shell_NotifyIconW(op, &data) != 0
-    }
+    let tip = format!(
+        "{} · UDP {} · {}",
+        text("Sonora 服务器", "Sonora Server"),
+        PORT.get().copied().unwrap_or_default(),
+        text("运行中", "Running")
+    );
+    unsafe { sonora::windows_icon::notify_tray(hwnd, op, 1, CALLBACK, &tip) }
 }
 fn menu(hwnd: HWND) {
     unsafe {

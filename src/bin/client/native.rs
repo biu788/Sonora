@@ -171,21 +171,7 @@ fn attach(h: HWND) -> bool {
     true
 }
 fn icon(h: HWND, op: u32) -> bool {
-    unsafe {
-        let mut data = NOTIFYICONDATAW {
-            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
-            hWnd: h,
-            uID: 2,
-            uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
-            uCallbackMessage: TRAY,
-            hIcon: sonora::windows_icon::tray_icon(),
-            ..Default::default()
-        };
-        for (dst, src) in data.szTip.iter_mut().zip("Sonora".encode_utf16()) {
-            *dst = src
-        }
-        Shell_NotifyIconW(op, &data) != 0
-    }
+    unsafe { sonora::windows_icon::notify_tray(h, op, 2, TRAY, "Sonora") }
 }
 pub(super) fn exiting() -> bool {
     EXIT.load(SeqCst)

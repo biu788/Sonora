@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use sonora::daily_log::{LogWriter, write_log};
 use sonora::*;
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     net::IpAddr,
     path::PathBuf,
     sync::{Arc, Mutex},
@@ -21,7 +21,7 @@ use std::{
 };
 use tokio::{sync::mpsc, time::timeout};
 
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Config {
     bind: String,
@@ -55,9 +55,6 @@ impl Config {
         self.next_room_id = id.checked_add(1).context("频道编号已用尽")?;
         Ok(id)
     }
-    fn reorder_room(&mut self, id: Id, target: Id, after: bool) -> Result<()> {
-        reorder_rooms(&mut self.rooms, id, target, after)
-    }
 
     fn read(file: &std::path::Path) -> Result<Self> {
         if !file.try_exists()? {
@@ -82,17 +79,9 @@ impl Config {
             self.description.len() <= 512 && !self.description.chars().any(char::is_control),
             "服务器说明应为单行，最多 512 字节"
         );
-        ensure!(
-            self.next_room_id > 0 && self.rooms.iter().all(|r| r.id < self.next_room_id),
-            "next_room_id 必须大于所有现有频道编号"
-        );
         ensure!(self.rooms.len() <= 128, "频道数量不能超过 128");
-        ensure!(
-            self.room_passwords
-                .iter()
-                .all(|(id, pw)| !pw.is_empty() && self.rooms.iter().any(|r| r.id == *id)),
-            "频道密码表中存在空密码或无效频道"
-        );
+        let mut parents = HashMap::with_capacity(self.rooms.len());
+        let mut names = HashSet::with_capacity(self.rooms.len());
         for room in &self.rooms {
             ensure!(
                 BITRATES.contains(&room.bitrate),
@@ -101,33 +90,34 @@ impl Config {
                 BITRATES
             );
             ensure!(
-                room.id > 0
-                    && room.id < u32::MAX
-                    && valid_label(&room.name, 40)
-                    && room.topic.len() <= 512,
+                room.id > 0 && valid_label(&room.name, 40) && room.topic.len() <= 512,
                 "频道配置错误"
             );
             ensure!(
-                self.rooms.iter().filter(|r| r.id == room.id).count() == 1,
+                parents.insert(room.id, room.parent).is_none(),
                 "频道 ID 重复"
             );
             ensure!(
-                self.rooms
-                    .iter()
-                    .filter(|r| r.parent == room.parent && r.name == room.name)
-                    .count()
-                    == 1,
+                names.insert((room.parent, room.name.as_str())),
                 "同层频道重名"
             );
+        }
+        ensure!(
+            self.next_room_id > 0 && parents.keys().all(|&id| id < self.next_room_id),
+            "next_room_id 必须大于所有现有频道编号"
+        );
+        ensure!(
+            self.room_passwords
+                .iter()
+                .all(|(id, pw)| !pw.is_empty() && parents.contains_key(id)),
+            "频道密码表中存在空密码或无效频道"
+        );
+        // Parents may follow their children in the saved order.
+        for room in &self.rooms {
             let mut parent = room.parent;
             for _ in 0..3 {
                 let Some(id) = parent else { break };
-                parent = self
-                    .rooms
-                    .iter()
-                    .find(|r| r.id == id)
-                    .context("上级频道不存在")?
-                    .parent;
+                parent = *parents.get(&id).context("上级频道不存在")?;
             }
             ensure!(parent.is_none(), "频道最多四层，不能循环嵌套");
         }
@@ -166,7 +156,7 @@ fn generate() -> Result<Identity> {
     })
 }
 fn main() {
-    sonora::licenses::print_if_requested();
+    licenses::print_if_requested();
     if let Err(e) = run() {
         let msg = format!("服务器启动或运行失败：{e:#}");
         let _ = log_at(&beside("logs"), &msg);
@@ -334,7 +324,7 @@ impl Hub {
             next: 1,
         })
     }
-    fn log(&self, msg: &str) {
+    fn log(&self, msg: impl Into<String>) {
         let Some(logs) = &self.logs else { return };
         let now = chrono::Local::now().fixed_offset();
         let lost = self.dropped_logs.get();
@@ -342,7 +332,7 @@ impl Hub {
         {
             self.dropped_logs.set(0);
         }
-        if !logs.try_write(now, msg.to_owned()) {
+        if !logs.try_write(now, msg.into()) {
             self.dropped_logs
                 .set(self.dropped_logs.get().saturating_add(1));
         }
@@ -373,11 +363,13 @@ impl Hub {
         }
     }
     fn send_network(&self, peer: &Peer) {
-        let mut stats = vec![peer.network()];
-        if let Some(other) = peer.watch.and_then(|id| self.peers.get(&id)) {
-            stats.push(other.network());
-        }
-        peer.push(Event::Connections(stats));
+        peer.push(Event::Connections {
+            seconds: peer.connected.elapsed().as_secs(),
+            watched: peer
+                .watch
+                .and_then(|id| self.peers.get(&id))
+                .map(Peer::network),
+        });
     }
     fn announce_join(&self, id: Id) {
         let new = &self.peers[&id];
@@ -414,6 +406,7 @@ impl Hub {
             });
             peer.enqueue(msg.clone());
         }
+        self.broadcast(Event::Notice(format!("{} 已连接", new.user.name)));
     }
     fn notice(&self, s: String) {
         self.log(&s);
@@ -421,11 +414,12 @@ impl Hub {
     }
     fn check_name(&self, nick: &str, except: Id) -> Result<()> {
         ensure!(valid_label(nick, 24), "昵称应为 1–24 个字符");
+        let normalized = nick.to_lowercase();
         ensure!(
             !self
                 .peers
                 .values()
-                .any(|p| p.user.id != except && p.user.name.to_lowercase() == nick.to_lowercase()),
+                .any(|p| p.user.id != except && p.user.name.to_lowercase() == normalized),
             "昵称已被使用"
         );
         Ok(())
@@ -460,7 +454,7 @@ impl Hub {
                         Scope::Channel(id) => format!("频道 #{id}"),
                         _ => label.to_owned(),
                     };
-                    self.log(&format!("临时封禁 IP={ip} 范围={target} 时长={seconds}秒"));
+                    self.log(format!("临时封禁 IP={ip} 范围={target} 时长={seconds}秒"));
                     anyhow::bail!("{label}错误次数过多，请在 {seconds} 秒后重试");
                 }
                 anyhow::bail!("{label}验证已临时限制，请在 {seconds} 秒后重试")
@@ -509,7 +503,7 @@ impl Hub {
         let user = User {
             avatar: self.avatars.hash(&identity),
             id,
-            name: nick.clone(),
+            name: nick,
             room: WAITING,
             identity,
             ip: None,
@@ -517,9 +511,9 @@ impl Hub {
             deaf,
             admin: !admin.is_empty(),
         };
-        self.log(&format!(
-            "登录 #{id} 用户={nick:?} IP={} 管理员={}",
-            ip, user.admin
+        self.log(format!(
+            "登录 #{id} 用户={:?} IP={ip} 管理员={}",
+            user.name, user.admin
         ));
         let peer = Peer {
             user,
@@ -535,7 +529,6 @@ impl Hub {
         peer.push(Event::Welcome(id));
         self.peers.insert(id, peer);
         self.announce_join(id);
-        self.notice(format!("{nick} 已连接"));
         Ok(id)
     }
     fn leave(&mut self, id: Id) {
@@ -580,27 +573,30 @@ impl Hub {
             }
             Command::Chat(to, text) => {
                 ensure!(valid_chat(&text), "消息须为单行，最多 1000 字");
-                match to {
-                    Target::Channel(i) => ensure!(i != WAITING && me.room == i, "请先加入频道"),
-                    Target::Private(i) => ensure!(self.peers.contains_key(&i), "对方已离线"),
-                    _ => {}
-                }
-                let message = Outbound::new(Event::Chat {
+                let chat = Event::Chat {
                     from: id,
                     name: me.name.clone(),
                     to,
                     text,
-                });
-                for (&i, p) in &self.peers {
-                    if match to {
-                        Target::Server => true,
-                        Target::Channel(r) => p.user.room == r,
-                        Target::Private(u) => i == id || u == i,
-                    } {
-                        p.enqueue(message.clone());
+                };
+                match to {
+                    Target::Server => self.broadcast(chat),
+                    Target::Channel(room) => {
+                        ensure!(room != WAITING && me.room == room, "请先加入频道");
+                        let message = Outbound::new(chat);
+                        for p in self.peers.values().filter(|p| p.user.room == room) {
+                            p.enqueue(message.clone());
+                        }
+                    }
+                    Target::Private(other) => {
+                        let recipient = self.peers.get(&other).context("对方已离线")?;
+                        let message = Outbound::new(chat);
+                        recipient.enqueue(message.clone());
+                        if other != id {
+                            self.peers[&id].enqueue(message);
+                        }
                     }
                 }
-                return Ok(());
             }
             Command::Join(room, password) => {
                 if me.room == room {
@@ -644,7 +640,6 @@ impl Hub {
                 let p = self.peers.get(&uid).context("用户已离线")?;
                 p.push(Event::Bye("管理员已将你移出服务器".into()));
                 self.leave(uid);
-                return Ok(());
             }
             _ => anyhow::bail!("此操作需要管理员权限"),
         }
@@ -658,11 +653,8 @@ impl Hub {
         let mut cfg = self.cfg.clone();
         let change = match msg {
             Command::ReorderRoom { id, target, after } => {
-                cfg.reorder_room(id, target, after)?;
-                if cfg.rooms == self.cfg.rooms {
-                    return Ok(None);
-                }
-                Change::RoomReordered { id, target, after }
+                reorder_rooms(&mut cfg.rooms, id, target, after)?;
+                Some(Change::RoomReordered { id, target, after })
             }
             Command::SaveServer {
                 name,
@@ -684,12 +676,16 @@ impl Hub {
                 cfg.description = description;
                 cfg.name = name;
                 cfg.max_clients = capacity;
-                Change::Server {
+                let visible = cfg.name != self.cfg.name
+                    || cfg.description != self.cfg.description
+                    || capacity != self.cfg.max_clients
+                    || cfg.password.is_empty() != self.cfg.password.is_empty();
+                visible.then(|| Change::Server {
                     name: cfg.name.clone(),
                     description: cfg.description.clone(),
                     capacity,
                     password_required: !cfg.password.is_empty(),
-                }
+                })
             }
             Command::SaveRoom(mut room, password) => {
                 let create = room.id == 0;
@@ -718,24 +714,35 @@ impl Hub {
                     }
                 }
                 room.locked = cfg.room_passwords.contains_key(&room.id);
-                if create {
-                    cfg.rooms.push(room.clone())
+                let visible = if create {
+                    cfg.rooms.push(room.clone());
+                    true
                 } else {
                     let id = room.id;
-                    *cfg.rooms
+                    let old = cfg
+                        .rooms
                         .iter_mut()
                         .find(|r| r.id == id)
-                        .context("频道不存在")? = room.clone();
-                }
-                Change::RoomSaved(room)
+                        .context("频道不存在")?;
+                    let changed = *old != room;
+                    if changed {
+                        old.clone_from(&room);
+                    }
+                    changed
+                };
+                visible.then_some(Change::RoomSaved(room))
             }
             Command::Delete(id) => {
                 delete_room(&mut cfg.rooms, id)?;
                 cfg.room_passwords.remove(&id);
-                Change::RoomDeleted(id)
+                Some(Change::RoomDeleted(id))
             }
             _ => unreachable!(),
         };
+        // Include passwords: a password-only edit may leave the public fields unchanged.
+        if cfg == self.cfg {
+            return Ok(None);
+        }
         cfg.validate()?;
 
         Ok(Some(Edit {
@@ -745,8 +752,8 @@ impl Hub {
         }))
     }
 
-    fn commit_edit(&mut self, id: Id, cfg: Config, change: Change) {
-        if let Change::RoomDeleted(deleted) = &change {
+    fn commit_edit(&mut self, id: Id, cfg: Config, change: Option<Change>) {
+        if let Some(Change::RoomDeleted(deleted)) = &change {
             for p in self.peers.values_mut() {
                 if p.user.room == *deleted {
                     p.user.room = WAITING;
@@ -758,7 +765,9 @@ impl Hub {
         if changed {
             self.broadcast(Event::PasswordChanged(id));
         }
-        self.broadcast(Event::Delta(change));
+        if let Some(change) = change {
+            self.broadcast(Event::Delta(change));
+        }
     }
 
     fn move_user(&mut self, uid: Id, room: Id) -> Result<()> {
@@ -766,8 +775,8 @@ impl Hub {
             let u = &mut self.peers.get_mut(&uid).context("用户已离线")?.user;
             if u.room != WAITING {
                 u.room = WAITING;
-                let nick = u.name.clone();
-                self.notice(format!("{nick} 返回了等候区"));
+                let notice = format!("{} 返回了等候区", u.name);
+                self.notice(notice);
                 self.broadcast(Event::Delta(Change::Moved {
                     id: uid,
                     room: WAITING,
@@ -810,14 +819,17 @@ impl Hub {
         if u.room == WAITING || u.muted || u.deaf || packet[..4] != u.room.to_be_bytes() {
             return;
         }
-        let frame = bytes::Bytes::from([&id.to_be_bytes()[..], packet].concat());
+        let mut frame = None;
         for (&i, other) in &self.peers {
             if id != i
                 && u.room == other.user.room
                 && (activity
                     || (other.listening && !other.user.deaf && !other.blocked.contains(&id)))
             {
-                let _ = other.conn.send_datagram(frame.clone());
+                let bytes = frame.get_or_insert_with(|| {
+                    bytes::Bytes::from([&id.to_be_bytes()[..], packet].concat())
+                });
+                let _ = other.conn.send_datagram(bytes.clone());
             }
         }
     }
@@ -828,7 +840,7 @@ type EditGate = Arc<tokio::sync::Mutex<()>>;
 struct Edit {
     file: PathBuf,
     cfg: Config,
-    change: Change,
+    change: Option<Change>,
 }
 
 impl Edit {
@@ -948,7 +960,7 @@ async fn session(conn: Connection, hub: Shared, edits: EditGate, slots: Slots) -
         while let Ok(frame) = conn.read_datagram().await {
             match rate.check(frame.len(), Instant::now()) {
                 AudioAction::Forward => hub.lock().unwrap().voice(id, &frame),
-                AudioAction::Drop => continue,
+                AudioAction::Drop => {}
                 AudioAction::Disconnect => return Some("异常语音流量"),
             }
         }
@@ -963,7 +975,7 @@ async fn session(conn: Connection, hub: Shared, edits: EditGate, slots: Slots) -
     let mut h = hub.lock().unwrap();
     if let Some(reason) = violation {
         let ip = conn.remote_address().ip().to_canonical();
-        h.log(&format!("异常断开 #{id} IP={ip} 原因={reason}"));
+        h.log(format!("异常断开 #{id} IP={ip} 原因={reason}"));
         conn.close(2u8.into(), reason.as_bytes());
     } else {
         conn.close(0u8.into(), b"bye");
@@ -977,6 +989,10 @@ mod tests {
     use super::*;
     use quinn::{RecvStream, SendStream};
     use std::net::SocketAddr;
+
+    fn member_count(state: &State, room: Id) -> usize {
+        state.users.iter().filter(|u| u.room == room).count()
+    }
     struct Bot {
         conn: Connection,
         tx: SendStream,
@@ -1035,14 +1051,11 @@ mod tests {
             match &event {
                 Event::Snapshot(_) => panic!("unexpected full snapshot after login"),
                 Event::Delta(change) => self.world.apply(change.clone()).unwrap(),
-                Event::Connections(stats) => {
-                    assert!((1..=2).contains(&stats.len()));
-                    assert_eq!(stats[0].id, self.id);
-                    assert!(
-                        stats
-                            .iter()
-                            .all(|n| n.quality.loss_tenths.is_none_or(|v| v <= 1000))
-                    );
+                Event::Connections {
+                    watched: Some(n), ..
+                } => {
+                    assert_ne!(n.id, self.id);
+                    assert!(n.quality.loss_tenths.is_none_or(|v| v <= 1000));
                 }
                 _ => {}
             }
@@ -1117,7 +1130,6 @@ mod tests {
         let hash = fingerprint(&bytes);
         assert!(bytes.len() > 65536);
         assert!(transfer(&b.conn, Put(0), b"bad").await.is_err());
-        assert!(transfer(&b.conn, Remove(a.id), &[]).await.is_err());
         assert!(transfer(&a.conn, Put(uid), b"bad").await.is_err());
         assert!(
             transfer(&a.conn, Get("../outside".into()), &[])
@@ -1127,8 +1139,20 @@ mod tests {
         transfer(&b.conn, Put(uid), &bytes).await?;
         a.state(|s| s.avatar(uid) == Some(hash.as_str())).await;
         assert_eq!(transfer(&a.conn, Get(hash.clone()), &[]).await?, bytes);
+        transfer(&b.conn, Put(uid), &bytes).await?;
+        b.command(Command::Chat(Target::Server, "after duplicate".into()))
+            .await;
+        a.until(|event| {
+            assert!(!matches!(event, Event::Delta(Change::Avatar { .. })));
+            matches!(event, Event::Chat { .. })
+        })
+        .await;
+        // A second owner can repair a damaged shared blob, even at the same length.
+        let path = dir.join("avatars").join(format!("{hash}.avatar"));
+        std::fs::write(&path, vec![0; bytes.len()])?;
         transfer(&a.conn, Put(0), &bytes).await?;
         b.state(|s| s.avatar(0) == Some(hash.as_str())).await;
+        assert_eq!(std::fs::read(path)?, bytes);
         let store = avatars::Store::open(dir.join("avatars"))?;
         assert_eq!(store.hash(&key), Some(hash.clone()));
         assert_eq!(store.hash("server"), Some(hash.clone()));
@@ -1140,6 +1164,7 @@ mod tests {
         assert_eq!(transfer(&b.conn, Get(hash.clone()), &[]).await?, bytes);
         let store = avatars::Store::open(dir.join("avatars"))?;
         assert_eq!(store.hash(&key), None);
+        assert!(transfer(&c.conn, Remove(a.id), &[]).await.is_err());
         assert!(transfer(&c.conn, Put(c.id), b"not an image").await.is_err());
         b.command(Command::Chat(Target::Server, "ok".into())).await;
         assert_eq!(a.next_text().await, "ok");
@@ -1163,7 +1188,10 @@ mod tests {
                 .unwrap();
             assert!(error.to_string().contains("管理密钥错误"));
         }
-        let guest = Bot::enter(&ep, addr, "guest", "").await?;
+        let mut guest = Bot::enter(&ep, addr, "guest", "").await?;
+        guest
+            .until(|e| matches!(e, Event::Notice(text) if text == "guest 已连接"))
+            .await;
         let blocked = Bot::enter(&ep, addr, "tester", &admin).await.err().unwrap();
         assert!(blocked.to_string().contains("管理密钥验证已临时限制"));
         handle.abort();
@@ -1171,6 +1199,8 @@ mod tests {
         timeout(Duration::from_secs(3), ep.wait_idle()).await?;
         finish_logs(&hub);
         let entries = collect_test_logs(&dir)?;
+        assert_eq!(entries.matches("用户=\"guest\" IP=127.0.0.1").count(), 1);
+        assert!(!entries.contains("guest 已连接"));
         assert_eq!(entries.matches("临时封禁 IP=127.0.0.1").count(), 1);
         assert!(!entries.contains("invalid-key") && !entries.contains(&admin));
         std::fs::remove_dir(dir)?;
@@ -1222,7 +1252,8 @@ mod tests {
         b.until(|e| matches!(e, Event::Error(s) if s.contains("临时限制")))
             .await;
         a.command(Command::Join(1, String::new())).await;
-        a.state(|s| s.count(1) == 1 && s.count(WAITING) == 1).await;
+        a.state(|s| member_count(s, 1) == 1 && member_count(s, WAITING) == 1)
+            .await;
         for _ in 0..5 {
             let error = Bot::login(&ep, addr, "C", "", PROTOCOL, "bad-guess")
                 .await
@@ -1274,7 +1305,7 @@ mod tests {
         assert_eq!(a.next_text().await, "move");
         hub.lock().unwrap().network();
         a.state(|s| s.user(b.id).unwrap().ip == Some(ip)).await;
-        b.until(|e| matches!(e, Event::Connections(_))).await;
+        b.until(|e| matches!(e, Event::Connections { .. })).await;
         assert!(b.world.users.iter().all(|user| user.ip.is_none()));
         task.abort();
         finish_logs(&hub);
@@ -1336,15 +1367,15 @@ mod tests {
         };
         b.command(Command::ReportQuality(sample)).await;
         b.command(Command::Watch(Some(a.id))).await;
-        b.until(|e| matches!(e, Event::Connections(ns) if ns.len() == 2 && ns[0].quality == sample && ns[1].quality == Quality::default())).await;
+        b.until(|e| matches!(e, Event::Connections { watched: Some(n), .. } if n.id == a.id && n.quality == Quality::default())).await;
         b.command(Command::Watch(None)).await;
-        b.until(|e| matches!(e, Event::Connections(ns) if ns.len() == 1))
+        b.until(|e| matches!(e, Event::Connections { watched: None, .. }))
             .await;
         a.command(Command::Watch(Some(b.id))).await;
-        a.until(|e| matches!(e, Event::Connections(ns) if ns.len() == 2 && ns[1].id == b.id && ns[1].quality == sample))
+        a.until(|e| matches!(e, Event::Connections { watched: Some(n), .. } if n.id == b.id && n.quality == sample))
             .await;
         a.command(Command::Watch(None)).await;
-        a.until(|e| matches!(e, Event::Connections(ns) if ns.len() == 1))
+        a.until(|e| matches!(e, Event::Connections { watched: None, .. }))
             .await;
         b.command(Command::Chat(
             Target::Channel(WAITING),
@@ -1397,6 +1428,30 @@ mod tests {
             stored.room_passwords.get(&2).map(String::as_str),
             Some("room-secret")
         );
+        {
+            let h = hub.lock().unwrap();
+            let server_edit = |password| Command::SaveServer {
+                name: stored.name.clone(),
+                description: stored.description.clone(),
+                capacity: stored.max_clients,
+                password,
+            };
+            assert!(h.prepare_edit(a.id, server_edit(None))?.is_none());
+            assert!(
+                h.prepare_edit(a.id, server_edit(Some("changed".into())))?
+                    .is_some()
+            );
+            let room_edit = |password| Command::SaveRoom(room(2, "小队", 64), password);
+            assert!(h.prepare_edit(a.id, room_edit(None))?.is_none());
+            assert!(
+                h.prepare_edit(a.id, room_edit(Some("room-secret".into())))?
+                    .is_none()
+            );
+            assert!(
+                h.prepare_edit(a.id, room_edit(Some("changed".into())))?
+                    .is_some()
+            );
+        }
         let reorder = || Command::ReorderRoom {
             id: 2,
             target: 1,
@@ -1424,7 +1479,8 @@ mod tests {
         a.command(Command::Join(1, String::new())).await;
         b.command(Command::Join(1, String::new())).await;
         c.command(Command::Join(2, "room-secret".into())).await;
-        a.state(|s| s.count(1) == 2 && s.count(2) == 1).await;
+        a.state(|s| member_count(s, 1) == 2 && member_count(s, 2) == 1)
+            .await;
 
         a.command(Command::Move(b.id, 2)).await;
         a.until(|e| matches!(e,Event::Error(s) if s.contains("密码频道")))
@@ -1433,8 +1489,13 @@ mod tests {
             .await;
         a.command(Command::Chat(Target::Private(c.id), "私聊".into()))
             .await;
+        a.command(Command::Chat(Target::Private(a.id), "自己".into()))
+            .await;
         a.command(Command::Chat(Target::Server, "全服".into()))
             .await;
+        for expected in ["频道", "私聊", "自己", "全服"] {
+            assert_eq!(a.next_text().await, expected);
+        }
         assert_eq!(b.next_text().await, "频道");
         assert_eq!(b.next_text().await, "全服");
         assert_eq!(c.next_text().await, "私聊");
@@ -1446,7 +1507,7 @@ mod tests {
         for (enabled, blocked) in [(false, vec![]), (true, vec![a.id])] {
             b.command(Command::Listen { enabled, blocked }).await;
             b.command(Command::Watch(Some(a.id))).await;
-            b.until(|e| matches!(e, Event::Connections(ns) if ns.len() == 2))
+            b.until(|e| matches!(e, Event::Connections { watched: Some(n), .. } if n.id == a.id))
                 .await;
             a.speak(1);
             a.conn
@@ -1462,7 +1523,7 @@ mod tests {
                     .is_err()
             );
             b.command(Command::Watch(None)).await;
-            b.until(|e| matches!(e, Event::Connections(ns) if ns.len() == 1))
+            b.until(|e| matches!(e, Event::Connections { watched: None, .. }))
                 .await;
         }
         b.command(Command::Listen {
@@ -1537,6 +1598,36 @@ mod tests {
                 && s.room(1).unwrap().bitrate == 128
         })
         .await;
+        // Both passwords change on disk, but both locks remain enabled.
+        let locked_room = b.world.room(2).unwrap().clone();
+        assert!(locked_room.locked);
+        a.command(Command::SaveRoom(locked_room, Some("new-room-key".into())))
+            .await;
+        a.command(server_edit(Some("new-server-key".into()))).await;
+        // Use the ordered chat echo to bound the check without a timing delay.
+        a.command(Command::Chat(Target::Server, "edits-done".into()))
+            .await;
+        let editor = a.id;
+        b.until(|event| {
+            assert!(!matches!(
+                event,
+                Event::Delta(Change::RoomSaved(_) | Change::Server { .. }) | Event::Chat { .. }
+            ));
+            matches!(event, Event::PasswordChanged(id) if *id == editor)
+        })
+        .await;
+        b.until(|event| {
+            assert!(!matches!(
+                event,
+                Event::Delta(Change::RoomSaved(_) | Change::Server { .. })
+                    | Event::PasswordChanged(_)
+            ));
+            matches!(event, Event::Chat { text, .. } if text == "edits-done")
+        })
+        .await;
+        let saved = Config::read(&file)?;
+        assert_eq!(saved.password, "new-server-key");
+        assert_eq!(saved.room_passwords[&2], "new-room-key");
         a.command(server_edit(Some(String::new()))).await;
         a.command(Command::SaveRoom(room(2, "改名", 192), None))
             .await;
@@ -1549,13 +1640,13 @@ mod tests {
         c.state(|s| s.room(2).is_some_and(|r| r.bitrate == 16 && !r.locked))
             .await;
         a.command(Command::Move(b.id, 2)).await;
-        c.state(|s| s.count(2) == 2).await;
+        c.state(|s| member_count(s, 2) == 2).await;
         c.command(Command::Chat(Target::Channel(2), "改名后发言".into()))
             .await;
         assert_eq!(c.next_text().await, "改名后发言");
         a.command(Command::Delete(1)).await;
         a.command(Command::Delete(2)).await;
-        c.state(|s| s.rooms.is_empty() && s.count(WAITING) == 3 && s.name == "新服")
+        c.state(|s| s.rooms.is_empty() && member_count(s, WAITING) == 3 && s.name == "新服")
             .await;
         let mut restarted = Config::read(&file)?;
         assert!(restarted.rooms.is_empty());
@@ -1614,19 +1705,23 @@ mod tests {
     #[test]
     fn daily_log_uses_local_date() -> Result<()> {
         let dir = beside(&format!("test-log-{}", rand::random::<u64>()));
+        let writer = LogWriter::start(dir.clone());
         for (time, msg) in [
             ("2026-12-15T23:59:58+08:00", "first"),
             ("2026-12-15T23:59:59+08:00", "second"),
-            ("2026-12-16T00:00:00+08:00", "third"),
+            ("2026-12-16T00:00:00+08:00", "third\r\nline\nend\r!"),
         ] {
-            write_log(&dir, chrono::DateTime::parse_from_rfc3339(time)?, msg)?;
+            assert!(writer.try_write(chrono::DateTime::parse_from_rfc3339(time)?, msg.into()));
         }
+        drop(writer);
         let day1 = dir.join("2026-12-15.log");
         let day2 = dir.join("2026-12-16.log");
         let first = std::fs::read_to_string(&day1)?;
         assert_eq!(first.lines().count(), 2);
         assert!(first.contains("first") && first.contains("second") && !first.contains("third"));
-        assert!(std::fs::read_to_string(&day2)?.contains("third"));
+        let second = std::fs::read_to_string(&day2)?;
+        assert_eq!(second.lines().count(), 1);
+        assert!(second.contains("third  line end !"));
         std::fs::remove_file(day1)?;
         std::fs::remove_file(day2)?;
         std::fs::remove_dir(dir)?;
@@ -1643,7 +1738,7 @@ mod tests {
         let edit = Edit {
             file,
             cfg,
-            change: Change::RoomDeleted(1),
+            change: Some(Change::RoomDeleted(1)),
         };
         let result = edit.persist(&hub, 1, |_, _| {
             assert!(
@@ -1729,17 +1824,52 @@ mod tests {
                 locked: false,
             });
         }
-        cfg.reorder_room(1, 2, true).unwrap();
-        cfg.reorder_room(4, 3, false).unwrap();
+        reorder_rooms(&mut cfg.rooms, 1, 2, true).unwrap();
+        reorder_rooms(&mut cfg.rooms, 4, 3, false).unwrap();
         let ids = cfg.rooms.iter().map(|r| r.id).collect::<Vec<_>>();
         assert_eq!(ids, [2, 1, 4, 3, 5]);
         assert_eq!(cfg.rooms[4].parent, Some(3));
         let previous = cfg.rooms.clone();
-        assert!(cfg.reorder_room(1, 3, true).is_err());
-        assert!(cfg.reorder_room(2, 999, false).is_err());
-        assert!(cfg.reorder_room(0, 1, false).is_err());
+        assert!(reorder_rooms(&mut cfg.rooms, 1, 3, true).is_err());
+        assert!(reorder_rooms(&mut cfg.rooms, 2, 999, false).is_err());
+        assert!(reorder_rooms(&mut cfg.rooms, 0, 1, false).is_err());
         assert_eq!(cfg.rooms, previous);
         assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn channel_index_accepts_unsorted_parents_and_checks_scope() {
+        let mut cfg = Config {
+            next_room_id: 6,
+            ..Config::default()
+        };
+        for id in (1..=5).rev() {
+            cfg.rooms.push(Room {
+                id,
+                parent: (id > 1).then_some(id - 1),
+                name: "同名".into(),
+                limit: 0,
+                topic: String::new(),
+                locked: false,
+                bitrate: DEFAULT_BITRATE,
+            });
+        }
+        assert!(cfg.validate().is_err()); // Five levels.
+        cfg.rooms[0].parent = Some(2);
+        assert!(cfg.validate().is_err()); // Duplicate sibling name.
+        cfg.rooms[0].name = "另一间".into();
+        cfg.room_passwords.insert(5, "test".into());
+        cfg.validate().unwrap();
+        cfg.rooms[0].id = 3;
+        assert!(
+            cfg.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("频道 ID 重复")
+        );
+        cfg.rooms[0].id = 5;
+        cfg.room_passwords.insert(6, "test".into());
+        assert!(cfg.validate().is_err());
     }
 
     #[test]

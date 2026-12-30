@@ -94,7 +94,7 @@ impl Default for Preferences {
     }
 }
 impl Preferences {
-    fn read(file: &std::path::Path) -> anyhow::Result<Self> {
+    fn read(file: &std::path::Path) -> Result<Self> {
         if !file.try_exists()? {
             return Ok(Self::default());
         }
@@ -143,35 +143,63 @@ impl Preferences {
             .insert(room, blob);
         true
     }
-    fn retain_room_passwords(&mut self, keep: impl Fn(Id) -> bool) -> bool {
+    // Only a login snapshot needs to reconcile changes made while offline.
+    fn prune_room_passwords(&mut self, state: &State) {
+        let Some(rooms) = self.room_passwords.get_mut(&self.address) else {
+            return;
+        };
+        let locked: HashSet<_> = state
+            .rooms
+            .iter()
+            .filter(|r| r.locked)
+            .map(|r| r.id)
+            .collect();
+        rooms.retain(|id, _| locked.contains(id));
+        if rooms.is_empty() {
+            self.room_passwords.remove(&self.address);
+        }
+    }
+    fn forget_room_password(&mut self, id: Id) -> bool {
         let Some(rooms) = self.room_passwords.get_mut(&self.address) else {
             return false;
         };
-        let count = rooms.len();
-        rooms.retain(|&id, _| keep(id));
-        let changed = rooms.len() != count;
+        let changed = rooms.remove(&id).is_some();
         if rooms.is_empty() {
             self.room_passwords.remove(&self.address);
         }
         changed
     }
-    fn sync_room_passwords(
+    fn confirm_room_password(
         &mut self,
         state: &State,
         current: Id,
         pending: &mut Option<PendingJoin>,
     ) -> bool {
-        let locked = |id| state.room(id).is_some_and(|room| room.locked);
-        let mut changed = self.retain_room_passwords(locked);
-        // Status and membership updates may arrive before the join is accepted.
-        if let Some(join) = pending.take_if(|join| join.room == current || !locked(join.room))
-            && join.room == current
-            && locked(current)
+        if let Some(join) = pending.take_if(|join| join.room == current)
             && let Some(password) = join.entered
+            && state.room(current).is_some_and(|r| r.locked)
         {
-            changed |= self.remember_room_password(current, &password);
+            return self.remember_room_password(current, &password);
         }
-        changed
+        false
+    }
+    fn sync_bookmark(&mut self, world: &State) -> bool {
+        let Some(mark) = self
+            .bookmarks
+            .iter_mut()
+            .find(|b| b.address == self.address)
+        else {
+            return false;
+        };
+        let rename = !mark.custom_name && mark.name != world.name;
+        if rename {
+            mark.name.clone_from(&world.name);
+        }
+        if mark.avatar != world.avatar {
+            mark.avatar.clone_from(&world.avatar);
+            return true;
+        }
+        rename
     }
     fn password_blob(&self, address: &str) -> Option<&[u8]> {
         let mark = self.bookmarks.iter().find(|b| b.address == address)?;
@@ -195,7 +223,6 @@ impl Preferences {
     }
     fn login_admin_key(&self, typed: &str) -> std::result::Result<String, &'static str> {
         // Collapsing the editor only changes its visibility.
-        let typed = typed.trim();
         if !typed.is_empty() {
             return Ok(typed.to_owned());
         }
@@ -243,7 +270,7 @@ impl Preferences {
         password: Option<&str>,
         auto: bool,
         cached: Option<&(String, Vec<u8>)>,
-    ) -> std::result::Result<(), &'static str> {
+    ) -> std::result::Result<(&Bookmark, Option<String>), &'static str> {
         if !valid_label(&name, 64) {
             return Err("书签名称需要 1–64 个字符");
         }
@@ -274,18 +301,21 @@ impl Preferences {
             None
         };
         let mut was_auto = false;
+        let saved = index.unwrap_or(self.bookmarks.len());
+        let mut previous_address = None;
         if let Some(i) = index {
             let mark = self.bookmarks.get_mut(i).ok_or("找不到这条书签")?;
             was_auto = self.auto_connect.as_ref() == Some(&mark.address);
-            if mark.address != address || password.is_some() {
+            let moved = mark.address != address;
+            if moved || password.is_some() {
                 mark.password = encrypted;
             }
-            if mark.address != address {
+            if moved {
+                previous_address = Some(std::mem::replace(&mut mark.address, address.clone()));
                 mark.avatar = None;
             }
-            mark.custom_name |= mark.name != name || mark.address != address;
+            mark.custom_name |= moved || mark.name != name;
             mark.name = name;
-            mark.address = address.clone();
         } else {
             self.bookmarks.push(Bookmark {
                 avatar: None,
@@ -304,11 +334,15 @@ impl Preferences {
         } else if !auto && was_auto {
             self.select_auto(None, None);
         }
-        Ok(())
+        Ok((&self.bookmarks[saved], previous_address))
     }
-    fn delete_bookmark(&mut self, index: usize, session: &mut Option<(String, Vec<u8>)>) {
+    fn delete_bookmark(
+        &mut self,
+        index: usize,
+        session: &mut Option<(String, Vec<u8>)>,
+    ) -> Option<Bookmark> {
         if index >= self.bookmarks.len() {
-            return;
+            return None;
         }
         let mark = self.bookmarks.remove(index);
         if session
@@ -320,6 +354,7 @@ impl Preferences {
         if self.auto_connect.as_ref() == Some(&mark.address) {
             self.auto_connect = None;
         }
+        Some(mark)
     }
     fn automatic(&self) -> Option<String> {
         self.auto_connect
@@ -395,10 +430,10 @@ impl PrivateChat {
 }
 
 struct Line {
-    time: String,
+    time: SharedString,
     target: Target,
-    author: String,
-    text: String,
+    author: SharedString,
+    text: SharedString,
 }
 
 fn chat_log_line(world: &State, from: Id, name: &str, to: Target, text: &str) -> String {
@@ -516,10 +551,13 @@ struct Client {
     link: Option<Link>,
     id: Id,
     world: State,
+    tree_index: std::cell::OnceCell<view::TreeIndex>,
+    wave_heights: [f32; 5],
     snapshot_at: Instant,
     pending_join: Option<PendingJoin>,
     copied_ip: Option<(Id, Instant)>,
-    members: HashMap<Id, sonora::Network>,
+    online_seconds: Option<u64>,
+    watched_network: Option<sonora::Network>,
     local_quality: sonora::Quality,
     watching: Option<Id>,
     sent_status: Option<(bool, bool)>,
@@ -528,6 +566,7 @@ struct Client {
     pending_password: String,
     binding: bool,
     native_ready: bool,
+    window_hidden: bool,
     pending_admin: String,
     extra: Field,
     limit: Field,
@@ -535,9 +574,8 @@ struct Client {
     bitrate: u16,
     remove_password: bool,
     validation: String,
-    inputs: Vec<String>,
-    outputs: Vec<String>,
-    devices_open: Option<bool>,
+    devices_open: Option<(bool, Vec<String>)>,
+    voice_readout: (i32, [Option<std::sync::Arc<str>>; 2]),
     test: Option<audio::Test>,
     testing: bool,
     audio_error: String,
@@ -550,6 +588,7 @@ struct Client {
     tab: Target,
     private: Vec<PrivateChat>,
     unread: HashSet<Target>,
+    messages: Entity<view::Messages>,
     lines: VecDeque<Line>,
     chat_log: sonora::daily_log::LogWriter,
     scroll: ScrollHandle,
@@ -569,7 +608,7 @@ fn focus(input: &Field, w: &mut Window, cx: &mut Ctx) {
     input.update(cx, |i, cx| i.focus(w, cx));
 }
 impl Client {
-    fn new(result: anyhow::Result<Preferences>, w: &mut Window, cx: &mut Ctx) -> Self {
+    fn new(result: Result<Preferences>, w: &mut Window, cx: &mut Ctx) -> Self {
         let can_save = result.is_ok();
         let message = result
             .as_ref()
@@ -581,7 +620,7 @@ impl Client {
         view::apply_theme(prefs.light, w, cx);
         let auto_pending = prefs.automatic();
         if let Some(addr) = &auto_pending {
-            prefs.address = addr.clone()
+            prefs.address.clone_from(addr)
         }
         let native_ready = native::install(w);
         let mut placeholders = Vec::new();
@@ -616,19 +655,9 @@ impl Client {
             {
                 let SliderEvent::Change(value) = event;
                 let percent = value.start().round() as u16;
-                if this.member_volume(id) != percent {
-                    this.change_volume(id, |v| v.set(percent));
+                if this.change_volume(id, |v| v.set(percent)).is_some() {
                     cx.notify();
                 }
-            }
-        })
-        .detach();
-        cx.subscribe_in(&addr, w, |this, _, evt: &InputEvent, w, cx| {
-            if matches!(evt, InputEvent::Change) {
-                // A manually entered admin key belongs to the current form. Saved
-                // credentials are looked up by the final address when connecting.
-                set(&this.password, String::new(), w, cx);
-                cx.notify()
             }
         })
         .detach();
@@ -639,9 +668,15 @@ impl Client {
                 if matches!(event, InputEvent::Focus | InputEvent::Blur) {
                     this.sync_typing(w);
                 }
-                if source == &this.bookmark_addr && matches!(event, InputEvent::Change) {
-                    this.remove_password = false;
-                    cx.notify();
+                if matches!(event, InputEvent::Change) {
+                    if source == &this.addr {
+                        // Manual address edits preserve the typed admin key.
+                        this.clear_login_password(w, cx);
+                        cx.notify();
+                    } else if source == &this.bookmark_addr {
+                        this.remove_password = false;
+                        cx.notify();
+                    }
                 }
                 if let InputEvent::PressEnter { .. } = event {
                     if source == &this.draft && this.panel.is_none() {
@@ -695,24 +730,18 @@ impl Client {
                             if sound.input != input || sound.output != output {
                                 return;
                             }
-                            if status[0] == audio::DeviceStatus::Missing {
-                                client.set_device(true, String::new());
-                                cx.notify();
-                            }
-                            if status[1] == audio::DeviceStatus::Missing {
-                                client.set_device(false, String::new());
-                                cx.notify();
+                            if client.prefs.sound.reset_missing_devices(&status) {
+                                client.devices_changed();
+                                if !client.window_hidden {
+                                    cx.notify();
+                                }
                             }
                             if let Some(old) = &previous
                                 && status
                                     .iter()
                                     .zip(old)
                                     .any(|(new, prior)| new.default_changed(prior))
-                                && let Some(controls) = client
-                                    .link
-                                    .as_ref()
-                                    .map(|l| &l.controls)
-                                    .or_else(|| client.test.as_ref().map(|t| &t.controls))
+                                && let Some(controls) = client.audio_controls()
                             {
                                 controls.lock().unwrap().reopen_devices = true;
                             }
@@ -752,6 +781,8 @@ impl Client {
         .detach();
         let handle = cx.focus_handle();
         handle.focus(w);
+        let client = cx.weak_entity();
+        let messages = cx.new(|_| view::Messages(client));
         Self {
             prefs,
             avatars: avatars::Avatars::new(),
@@ -769,10 +800,13 @@ impl Client {
             link: None,
             id: 0,
             world: State::default(),
+            tree_index: Default::default(),
+            wave_heights: [0.; 5],
             snapshot_at: Instant::now(),
             pending_join: None,
             copied_ip: None,
-            members: HashMap::new(),
+            online_seconds: None,
+            watched_network: None,
             local_quality: sonora::Quality::default(),
             watching: None,
             sent_status: None,
@@ -781,6 +815,7 @@ impl Client {
             pending_password: String::new(),
             binding: false,
             native_ready,
+            window_hidden: false,
             pending_admin: String::new(),
             extra,
             limit,
@@ -788,9 +823,8 @@ impl Client {
             bitrate: sonora::DEFAULT_BITRATE,
             remove_password: false,
             validation: String::new(),
-            inputs: vec![],
-            outputs: vec![],
             devices_open: None,
+            voice_readout: (-90, Default::default()),
             test: None,
             testing: false,
             audio_error: String::new(),
@@ -803,6 +837,7 @@ impl Client {
             tab: Target::Server,
             private: vec![],
             unread: HashSet::new(),
+            messages,
             lines: VecDeque::new(),
             chat_log: sonora::daily_log::LogWriter::start(beside("logs")),
             scroll: ScrollHandle::new(),
@@ -827,10 +862,16 @@ impl Client {
         self.world.user(self.id)
     }
     fn room(&self) -> Id {
-        self.me().map_or(0, |u| u.room)
+        // During a batch of changes, defer rebuilding the index until render.
+        self.tree_index.get().map_or_else(
+            || self.me().map_or(sonora::WAITING, |u| u.room),
+            |tree| tree.current,
+        )
     }
     fn is_admin(&self) -> bool {
-        self.me().is_some_and(|u| u.admin)
+        self.tree_index
+            .get()
+            .map_or_else(|| self.me().is_some_and(|u| u.admin), |tree| tree.admin)
     }
     fn send(&mut self, cmd: Command) -> bool {
         if let Some(link) = &self.link
@@ -850,12 +891,13 @@ impl Client {
             .as_ref()
             .map_or(100, |l| l.playback.lock().unwrap().volume(id).percent())
     }
-    fn change_volume(&mut self, id: Id, edit: impl FnOnce(&mut MemberVolume)) {
-        let Some(user) = self.world.user(id).filter(|u| u.id != self.id) else {
-            return;
-        };
-        let Some(link) = &self.link else { return };
-        let volume = link.playback.lock().unwrap().change_volume(id, edit);
+    fn change_volume(&mut self, id: Id, edit: impl FnOnce(&mut MemberVolume)) -> Option<u16> {
+        let user = self.world.user(id).filter(|u| u.id != self.id)?;
+        let link = self.link.as_ref()?;
+        let volume = link.playback.lock().unwrap().change_volume(id, edit)?;
+        if let Some(tree) = self.tree_index.get_mut() {
+            tree.set_blocked(id, volume.percent() == 0);
+        }
         if let Some(key) = self.prefs.volume_key(user) {
             if volume == MemberVolume::default() {
                 self.prefs.member_volumes.remove(&key);
@@ -864,36 +906,81 @@ impl Client {
             }
             self.save_pending = Some(Instant::now());
         }
+        Some(volume.percent())
     }
-    fn restore_volume(&self, user: &User) {
-        if user.id != self.id
-            && let Some(link) = &self.link
-            && let Some(key) = self.prefs.volume_key(user)
-            && let Some(volume) = self.prefs.member_volumes.get(&key)
-        {
-            link.playback
-                .lock()
-                .unwrap()
-                .change_volume(user.id, |v| *v = *volume);
+    fn restore_volumes<'a>(&self, users: impl IntoIterator<Item = &'a User>) {
+        let Some(link) = &self.link else { return };
+        if self.prefs.member_volumes.is_empty() {
+            return;
+        }
+        for user in users {
+            if user.id != self.id
+                && let Some(key) = self.prefs.volume_key(user)
+                && let Some(volume) = self.prefs.member_volumes.get(&key)
+            {
+                link.playback
+                    .lock()
+                    .unwrap()
+                    .change_volume(user.id, |v| *v = *volume);
+            }
         }
     }
-    fn sync_sound(&mut self, status: bool) {
-        if let Some(link) = &self.link {
-            link.controls.lock().unwrap().change(|s| {
-                s.sound = self.prefs.sound.clone();
-                s.muted = self.prefs.muted;
-                s.deaf = self.prefs.deaf;
-            });
-            if status {
-                sync_status(&mut self.sent_status, &self.prefs, &link.commands);
+    fn audio_controls(&self) -> Option<&std::sync::Mutex<Controls>> {
+        self.link
+            .as_ref()
+            .map(|l| l.controls.as_ref())
+            .or_else(|| self.test.as_ref().map(|t| t.controls.as_ref()))
+    }
+    fn refresh_voice_readout(&mut self) -> bool {
+        let state = self
+            .audio_controls()
+            .map(|controls| controls.lock().unwrap());
+        let (level, errors) = state
+            .as_ref()
+            .map_or((-90, &[None, None]), |s| (s.level, &s.device_errors));
+        let changed = self.voice_readout.1 != *errors;
+        if !changed && self.voice_readout.0 == level {
+            return false;
+        }
+        let update = changed.then(|| errors.clone());
+        drop(state);
+        self.voice_readout.0 = level;
+        if let Some(errors) = update {
+            self.voice_readout.1 = errors;
+        }
+        true
+    }
+    fn adjust_threshold(&mut self, step: i32) {
+        let threshold = &mut self.prefs.sound.threshold;
+        let next = (*threshold + step).clamp(-70, -10);
+        if next != *threshold {
+            *threshold = next;
+            if let Some(controls) = self.audio_controls() {
+                controls.lock().unwrap().set_threshold(next);
             }
+            self.save_pending = Some(Instant::now());
+        }
+    }
+    fn sync_sound(&mut self) {
+        if let Some(controls) = self.audio_controls() {
+            controls.lock().unwrap().set_sound(&self.prefs.sound);
+        }
+        self.persist();
+    }
+    fn sync_mute_status(&mut self) {
+        if let Some(link) = &self.link {
+            link.controls
+                .lock()
+                .unwrap()
+                .set_status(self.prefs.muted, self.prefs.deaf);
+            sync_status(&mut self.sent_status, &self.prefs, &link.commands);
         }
         self.persist();
     }
     fn sync_typing(&self, w: &Window) {
         if let Some(link) = &self.link {
             let typing = w.is_window_active() && self.text_fields.iter().any(|f| f.is_focused(w));
-            link.controls.lock().unwrap().change(|s| s.typing = typing);
+            link.controls.lock().unwrap().set_typing(typing);
         }
     }
     fn connect(&mut self, cx: &mut Ctx) {
@@ -909,7 +996,7 @@ impl Client {
         }
         self.message.clear();
         self.prefs.address = net::address(&host);
-        self.prefs.nickname = nick.clone();
+        self.prefs.nickname.clone_from(&nick);
         let pin = self.prefs.pins.get(&self.prefs.address).cloned();
         let state = Controls {
             sound: self.prefs.sound.clone(),
@@ -918,7 +1005,9 @@ impl Client {
             level: -90,
             ..Default::default()
         };
-        let key = match self.prefs.login_admin_key(&self.admin.read(cx).value()) {
+        let admin = self.admin.read(cx).value();
+        let typed = admin.trim();
+        let key = match self.prefs.login_admin_key(typed) {
             Ok(key) => key,
             Err(message) => {
                 self.message = message.into();
@@ -936,8 +1025,9 @@ impl Client {
                 }
             }
         }
-        self.pending_password = password.clone();
-        self.pending_admin = key.clone();
+        self.pending_password.clone_from(&password);
+        // Only a typed key needs saving after the server confirms the login.
+        typed.clone_into(&mut self.pending_admin);
         let login = Command::Login {
             version: PROTOCOL,
             nick,
@@ -949,12 +1039,15 @@ impl Client {
         };
         self.link = Some(net::start(self.prefs.address.clone(), pin, login, state));
     }
-    fn disconnect(&mut self, reason: String, w: &mut Window) {
-        self.avatars.dirty = true;
+    fn disconnect(&mut self, reason: String, w: &mut Window, cx: &mut Ctx) {
         self.avatars.close(w);
         if self.id != 0 {
+            self.avatars.dirty = true;
             self.play_cue(Cue::Leave);
+            set(&self.nick, self.prefs.nickname.clone(), w, cx);
         }
+        set(&self.draft, String::new(), w, cx);
+        self.devices_open = None;
         self.stop_test();
         self.pending_admin.clear();
         self.pending_password.clear();
@@ -967,13 +1060,15 @@ impl Client {
         self.drafts.clear();
         self.outbox.disconnected();
         self.world = State::default();
+        self.tree_index.take();
         self.id = 0;
         self.panel = None;
         self.pending_join = None;
         self.copied_ip = None;
         self.selected = Pick::Server;
         self.message = reason;
-        self.members.clear();
+        self.online_seconds = None;
+        self.watched_network = None;
         self.local_quality = sonora::Quality::default();
         self.watching = None;
         self.tab = Target::Server;
@@ -983,6 +1078,11 @@ impl Client {
         self.lines.clear();
         self.collapsed.clear();
     }
+    fn clear_login_password(&self, w: &mut Window, cx: &mut Ctx) {
+        if self.password.read(cx).text().len() != 0 {
+            set(&self.password, String::new(), w, cx);
+        }
+    }
     fn choose(&mut self, addr: String, w: &mut Window, cx: &mut Ctx) {
         // A bookmark can connect immediately. Never forward a typed key to
         // another bookmark; reselecting the current server preserves it.
@@ -991,7 +1091,8 @@ impl Client {
             set(&self.admin, String::new(), w, cx);
             self.advanced = false;
         }
-        set(&self.password, String::new(), w, cx);
+        // A bookmark can connect before the address change event is delivered.
+        self.clear_login_password(w, cx);
         self.message.clear();
         focus(&self.nick, w, cx);
     }
@@ -1004,26 +1105,23 @@ impl Client {
             if self.id == 0 || address == self.prefs.address {
                 return;
             }
-            self.disconnect("已断开连接".into(), w);
-            set(&self.nick, self.prefs.nickname.clone(), w, cx);
-            set(&self.draft, String::new(), w, cx);
+            self.disconnect("已断开连接".into(), w, cx);
         }
         self.close_panel(w);
         self.choose(address, w, cx);
         self.connect(cx);
     }
     fn delete_bookmark(&mut self, index: usize) {
-        if self
+        let Some(mark) = self
             .prefs
-            .bookmarks
-            .get(index)
-            .is_some_and(|b| b.address == self.prefs.address)
-        {
+            .delete_bookmark(index, &mut self.session_password)
+        else {
+            return;
+        };
+        if mark.address == self.prefs.address {
             self.pending_password.clear();
         }
-        self.avatars.dirty = true;
-        self.prefs
-            .delete_bookmark(index, &mut self.session_password);
+        self.avatars.dirty |= self.avatars.bookmark_only(&mark);
     }
     fn bookmark(&mut self) {
         let address = self.prefs.address.clone();
@@ -1035,7 +1133,7 @@ impl Client {
         {
             self.delete_bookmark(i);
         } else {
-            self.avatars.dirty = true;
+            // The connected server already keeps this avatar in the index.
             self.prefs.bookmarks.push(Bookmark {
                 avatar: self.world.avatar.clone(),
                 password: None,
@@ -1073,27 +1171,35 @@ impl Client {
         }
         self.binding = true;
         if let Some(l) = &self.link {
-            l.controls.lock().unwrap().change(|s| s.binding = true)
+            l.controls.lock().unwrap().set_binding(true)
         }
         native::listen();
     }
     fn end_binding(&mut self) {
-        self.binding = false;
+        if !std::mem::take(&mut self.binding) {
+            return;
+        }
         native::cancel();
         if let Some(l) = &self.link {
-            l.controls.lock().unwrap().change(|s| s.binding = false)
+            l.controls.lock().unwrap().set_binding(false)
         }
     }
+    fn move_destinations(&self, id: Id) -> impl Iterator<Item = &sonora::Room> {
+        let from = self.world.user(id).map_or(sonora::WAITING, |u| u.room);
+        let rooms: &[sonora::Room] = if from == sonora::WAITING {
+            &[]
+        } else {
+            &self.world.rooms
+        };
+        rooms.iter().filter(move |r| !r.locked && r.id != from)
+    }
     fn can_move(&self, id: Id) -> bool {
-        self.world.user(id).is_some_and(|u| {
-            u.room != 0 && self.world.rooms.iter().any(|r| !r.locked && r.id != u.room)
-        })
+        self.move_destinations(id).next().is_some()
     }
     fn room_tab(&self) -> Target {
-        if self.room() == 0 {
-            Target::Server
-        } else {
-            Target::Channel(self.room())
+        match self.room() {
+            sonora::WAITING => Target::Server,
+            room => Target::Channel(room),
         }
     }
     fn join(&mut self, id: Id, w: &mut Window, cx: &mut Ctx) {
@@ -1132,11 +1238,13 @@ impl Client {
         self.focus.focus(w);
     }
     fn stop_test(&mut self) {
+        if !std::mem::take(&mut self.testing) {
+            return;
+        }
         self.test.take();
         if let Some(l) = &self.link {
-            l.controls.lock().unwrap().change(|s| s.testing = false);
+            l.controls.lock().unwrap().set_testing(false);
         }
-        self.testing = false;
     }
     fn toggle_test(&mut self) {
         if self.testing {
@@ -1145,27 +1253,16 @@ impl Client {
         }
         self.audio_error.clear();
         if let Some(l) = &self.link {
-            l.controls.lock().unwrap().change(|s| s.testing = true);
+            l.controls.lock().unwrap().set_testing(true);
         } else {
             self.test = Some(audio::Test::start(self.prefs.sound.clone()));
         }
         self.testing = true;
     }
-    fn set_device(&mut self, input: bool, value: String) {
+    fn devices_changed(&mut self) {
         self.devices_open = None;
         self.audio_error.clear();
-        if input {
-            self.prefs.sound.input = value
-        } else {
-            self.prefs.sound.output = value
-        }
-        if let Some(test) = &self.test {
-            test.controls
-                .lock()
-                .unwrap()
-                .change(|s| s.sound = self.prefs.sound.clone());
-        }
-        self.sync_sound(false)
+        self.sync_sound()
     }
     fn open(&mut self, p: Panel, w: &mut Window, cx: &mut Ctx) {
         self.close_panel(w);
@@ -1175,9 +1272,7 @@ impl Client {
         self.validation.clear();
         self.remove_password = false;
         self.bitrate = sonora::DEFAULT_BITRATE;
-        set(&self.extra, String::new(), w, cx);
         set(&self.server_password, String::new(), w, cx);
-        set(&self.limit, "0".to_string(), w, cx);
         let value = match p {
             Panel::BookmarkForm(editor) => {
                 let mark = editor.index().and_then(|i| self.prefs.bookmarks.get(i));
@@ -1192,8 +1287,7 @@ impl Client {
                 Some(mark.map(|b| b.name.clone()).unwrap_or_default())
             }
             Panel::Settings(SettingsTab::Voice) => {
-                self.inputs = audio::names(true);
-                self.outputs = audio::names(false);
+                self.refresh_voice_readout();
                 self.audio_error.clear();
                 None
             }
@@ -1212,7 +1306,11 @@ impl Client {
                 focus(&self.server_password, w, cx);
                 None
             }
-            Panel::New(_) => Some(String::new()),
+            Panel::New(_) => {
+                set(&self.extra, String::new(), w, cx);
+                set(&self.limit, "0".to_string(), w, cx);
+                Some(String::new())
+            }
             Panel::Nickname => Some(self.prefs.nickname.clone()),
             _ => None,
         };
@@ -1239,47 +1337,46 @@ impl Client {
             self.finish_editor(w, cx);
             return;
         }
-        let name = self.edit.read(cx).value().trim().to_owned();
+        let name = || self.edit.read(cx).value().trim().to_owned();
+        let password_update = || {
+            if self.remove_password {
+                return Some(SharedString::default());
+            }
+            let value = self.server_password.read(cx).value();
+            (!value.is_empty()).then_some(value)
+        };
         if let Some(Panel::BookmarkForm(editor)) = self.panel {
             let index = editor.index();
-            let selected = matches!(editor, BookmarkEdit::Sidebar(_))
-                && index
-                    .and_then(|i| self.prefs.bookmarks.get(i))
-                    .is_some_and(|b| b.address == net::address(&self.addr.read(cx).value()));
-            let raw = self.bookmark_addr.read(cx).value();
-            let pw = self.server_password.read(cx).value();
-            let update = if self.remove_password {
-                Some("")
-            } else if pw.is_empty() {
-                None
-            } else {
-                Some(pw.as_ref())
-            };
-            let old_address = index
+            let bookmark_only = index
                 .and_then(|i| self.prefs.bookmarks.get(i))
-                .map(|b| b.address.clone());
+                .is_some_and(|mark| self.avatars.bookmark_only(mark));
+            let raw = self.bookmark_addr.read(cx).value();
+            let update = password_update();
             match self.prefs.save_bookmark(
                 index,
-                name,
+                name(),
                 &raw,
-                update,
+                update.as_ref().map(AsRef::as_ref),
                 self.bookmark_auto,
                 self.session_password.as_ref(),
             ) {
-                Ok(()) => {
-                    self.avatars.dirty = true;
-                    let new_address = net::bookmark_address(&raw);
+                Ok((mark, previous)) => {
+                    self.avatars.dirty |= previous.is_some() && bookmark_only;
                     if self.session_password.as_ref().is_some_and(|(host, _)| {
-                        (update.is_some() && Some(host) == new_address.as_ref())
-                            || (Some(host) == old_address.as_ref() && old_address != new_address)
+                        (update.is_some() && host == &mark.address)
+                            || Some(host) == previous.as_ref()
                     }) {
                         self.session_password = None;
                     }
-                    if selected
-                        && let Some(b) = index.and_then(|i| self.prefs.bookmarks.get(i))
-                        && b.address != net::address(&self.addr.read(cx).value())
+                    if matches!(editor, BookmarkEdit::Sidebar(_))
+                        && previous
+                            .is_some_and(|old| old == net::address(&self.addr.read(cx).value()))
                     {
-                        self.choose(b.address.clone(), w, cx);
+                        let address = mark.address.clone();
+                        self.choose(address, w, cx);
+                    }
+                    if self.id != 0 {
+                        self.prefs.sync_bookmark(&self.world);
                     }
                     self.persist();
                     self.finish_editor(w, cx)
@@ -1288,20 +1385,13 @@ impl Client {
             }
             return;
         }
-        let number = self.limit.read(cx).value().trim().parse::<u16>();
-        let pw = self.server_password.read(cx).value().to_string();
-        let password = if self.remove_password {
-            Some(String::new())
-        } else if pw.is_empty() {
-            None
-        } else {
-            Some(pw)
-        };
+        let number = || self.limit.read(cx).value().trim().parse::<u16>();
+        let password = || password_update().map(|value| value.to_string());
         let command = match self.panel {
             Some(Panel::Join(id)) => {
                 if self.pending_join.is_none() {
                     self.validation.clear();
-                    let entered = password.unwrap_or_default();
+                    let entered = password().unwrap_or_default();
                     if self.send(Command::Join(id, entered.clone())) {
                         self.pending_join = Some(PendingJoin {
                             room: id,
@@ -1314,7 +1404,7 @@ impl Client {
                 return;
             }
             Some(p @ (Panel::Edit(_) | Panel::New(_))) => {
-                let Ok(limit) = number else {
+                let Ok(limit) = number() else {
                     self.validation = "人数上限应为非负整数".into();
                     return;
                 };
@@ -1323,6 +1413,7 @@ impl Client {
                     Panel::New(parent) => (0, parent),
                     _ => unreachable!(),
                 };
+                let name = name();
                 if !valid_label(&name, 40) {
                     self.validation = "频道名需要 1–40 个字符".into();
                     return;
@@ -1342,14 +1433,15 @@ impl Client {
                         bitrate: self.bitrate,
                         locked: false,
                     },
-                    password,
+                    password(),
                 )
             }
             Some(Panel::Server) => {
-                let Ok(capacity @ 1..=256) = number else {
+                let Ok(capacity @ 1..=256) = number() else {
                     self.validation = "人数上限应为 1–256".into();
                     return;
                 };
+                let name = name();
                 if !valid_label(&name, 64) {
                     self.validation = "服务器名需要 1–64 个字符".into();
                     return;
@@ -1363,10 +1455,10 @@ impl Client {
                     description,
                     name,
                     capacity,
-                    password,
+                    password: password(),
                 }
             }
-            Some(Panel::Nickname) => Command::Rename(name),
+            Some(Panel::Nickname) => Command::Rename(name()),
             Some(Panel::Delete(id)) => Command::Delete(id),
             Some(Panel::Kick(id)) => Command::Kick(id),
             _ => return,
@@ -1375,7 +1467,7 @@ impl Client {
             password: Some(pw), ..
         } = &command
         {
-            self.pending_password = pw.clone()
+            self.pending_password.clone_from(pw)
         }
         if self.send(command) {
             set(&self.server_password, String::new(), w, cx);
@@ -1384,8 +1476,10 @@ impl Client {
     }
     fn switch(&mut self, target: Target, w: &mut Window, cx: &mut Ctx) {
         if self.tab != target {
-            self.drafts
-                .insert(self.tab, self.draft.read(cx).value().to_string());
+            let draft = self.draft.read(cx).text();
+            if draft.len() != 0 {
+                self.drafts.insert(self.tab, draft.into());
+            }
             set(
                 &self.draft,
                 self.drafts.remove(&target).unwrap_or_default(),
@@ -1396,6 +1490,12 @@ impl Client {
         self.tab = target;
         self.unread.remove(&target);
         self.scroll.scroll_to_bottom();
+        self.refresh_messages(cx);
+    }
+    fn refresh_messages(&self, cx: &mut App) {
+        if !self.window_hidden {
+            cx.notify(self.messages.entity_id());
+        }
     }
     fn private_target(&mut self, id: Id) -> Option<Target> {
         if let Some(chat) = self.private.iter().find(|c| c.peer == id) {
@@ -1417,7 +1517,8 @@ impl Client {
         }
     }
     fn send_chat(&mut self, w: &mut Window, cx: &mut Ctx) {
-        let text = self.draft.read(cx).value().trim().to_owned();
+        let draft = std::borrow::Cow::<str>::from(self.draft.read(cx).text());
+        let text = draft.trim();
         if !text.is_empty() && self.id != 0 {
             let to = match self.tab {
                 Target::Private(key) => {
@@ -1426,45 +1527,74 @@ impl Client {
                         .iter()
                         .find(|c| c.key == key && self.world.user(c.peer).is_some())
                     else {
-                        self.line(self.tab, String::new(), "对方已离线".into());
+                        self.line(cx, self.tab, String::new(), "对方已离线".into());
                         return;
                     };
                     Target::Private(chat.peer)
                 }
                 tab => tab,
             };
-            if !sonora::valid_chat(&text) {
-                self.line(self.tab, String::new(), "消息须为单行，最多 1000 字".into());
+            if !sonora::valid_chat(text) {
+                self.line(
+                    cx,
+                    self.tab,
+                    String::new(),
+                    "消息须为单行，最多 1000 字".into(),
+                );
             } else if self.outbox.pending.len() + self.outbox.unconfirmed.len() >= 64 {
                 self.line(
+                    cx,
                     self.tab,
                     String::new(),
                     "未确认的消息过多，请先复制保留或稍后再试".into(),
                 );
-            } else if self.send(Command::Chat(to, text.clone())) {
-                self.outbox.pending.push_back((to, text));
+            } else if self.send(Command::Chat(to, text.to_owned())) {
+                self.outbox.pending.push_back((to, text.to_owned()));
                 set(&self.draft, String::new(), w, cx);
             }
         }
         focus(&self.draft, w, cx);
     }
-    fn line(&mut self, target: Target, author: String, text: String) {
-        self.lines.push_back(Line {
-            time: chrono::Local::now().format("%H:%M:%S").to_string(),
+    fn line(&mut self, cx: &mut Ctx, target: Target, author: String, text: String) {
+        self.line_at(
+            cx,
             target,
             author,
             text,
+            chrono::Local::now().fixed_offset(),
+        );
+    }
+    fn line_at(
+        &mut self,
+        cx: &mut Ctx,
+        target: Target,
+        author: String,
+        text: String,
+        at: chrono::DateTime<chrono::FixedOffset>,
+    ) {
+        self.lines.push_back(Line {
+            time: at.format("%H:%M:%S").to_string().into(),
+            target,
+            author: author.into(),
+            text: text.into(),
         });
-        if self.lines.len() > 600 {
-            self.lines.pop_front();
-        }
+        let evicted_visible = self.lines.len() > 600
+            && self
+                .lines
+                .pop_front()
+                .is_some_and(|line| line.target == self.tab);
         if target == self.tab {
-            self.scroll.scroll_to_bottom()
+            self.scroll.scroll_to_bottom();
         } else {
             self.unread.insert(target);
         }
+        if target == self.tab || evicted_visible {
+            self.refresh_messages(cx);
+        }
     }
-    fn handle(&mut self, msg: Event, w: &mut Window, cx: &mut Ctx) {
+    // Return whether this event needs a repaint. Keep statistics current even
+    // when the corresponding details are not on screen.
+    fn handle(&mut self, msg: Event, w: &mut Window, cx: &mut Ctx) -> bool {
         match msg {
             Event::PasswordChanged(editor) => {
                 let password = if editor == self.id {
@@ -1477,10 +1607,18 @@ impl Client {
                     self.persist()
                 }
             }
-            Event::Connections(stats) => {
-                self.members = stats.into_iter().map(|s| (s.id, s)).collect()
+            Event::Connections { seconds, watched } => {
+                let elapsed_changed = self.online_seconds.replace(seconds) != Some(seconds);
+                let old = std::mem::replace(&mut self.watched_network, watched);
+                return view::connection_changed(
+                    view::visible_details(w.viewport_size().width, self.panel, self.selected),
+                    self.id,
+                    elapsed_changed,
+                    old,
+                    watched,
+                );
             }
-            Event::Notice(s) => self.line(Target::Server, String::new(), s),
+            Event::Notice(s) => self.line(cx, Target::Server, String::new(), s),
             Event::Error(s) if s.starts_with(sonora::CHAT_REJECTED) => {
                 if let Some((to, text)) = self.outbox.pending.pop_front() {
                     let target = match to {
@@ -1491,20 +1629,20 @@ impl Client {
                             .map_or(to, |c| Target::Private(c.key)),
                         _ => to,
                     };
-                    if target == self.tab && self.draft.read(cx).value().is_empty() {
+                    if target == self.tab && self.draft.read(cx).text().len() == 0 {
                         set(&self.draft, text, w, cx);
                     } else {
                         self.outbox.unconfirmed.push(text);
                     }
                 }
-                self.line(self.tab, String::new(), s);
+                self.line(cx, self.tab, String::new(), s);
             }
             Event::Error(s) => {
                 let pending = self.pending_join.take();
                 if let Some(join) = &pending
                     && s.starts_with("频道密码错误")
                 {
-                    if self.prefs.retain_room_passwords(|id| id != join.room) {
+                    if self.prefs.forget_room_password(join.room) {
                         self.persist();
                     }
                     if join.entered.is_none() && self.panel.is_none() {
@@ -1516,11 +1654,11 @@ impl Client {
                     set(&self.server_password, String::new(), w, cx);
                     focus(&self.server_password, w, cx);
                 } else {
-                    self.line(self.tab, String::new(), s)
+                    self.line(cx, self.tab, String::new(), s)
                 }
             }
             // The network task consumes handshake and disconnect events.
-            Event::Welcome(_) | Event::Bye(_) => {}
+            Event::Welcome(_) | Event::Bye(_) | Event::Snapshot(_) => {}
             Event::Chat {
                 from,
                 name,
@@ -1539,51 +1677,47 @@ impl Client {
                     }
                 }
                 let entry = chat_log_line(&self.world, from, &name, to, &text);
-                if !self
-                    .chat_log
-                    .try_write(chrono::Local::now().fixed_offset(), entry)
-                {
+                let at = chrono::Local::now().fixed_offset();
+                if !self.chat_log.try_write(at, entry) {
                     self.line(
+                        cx,
                         Target::Server,
                         String::new(),
                         "聊天日志队列已满，部分消息未保存".into(),
                     );
                 }
-                self.line(target, name, text);
-            }
-            Event::Snapshot(state) => {
-                for user in &state.users {
-                    self.restore_volume(user);
-                }
-                self.avatars.dirty = true;
-                self.world = state;
-                self.snapshot_at = Instant::now();
-                self.sync_world(sonora::WAITING, w, cx);
+                self.line_at(cx, target, name, text, at);
             }
             Event::Delta(change) => {
                 if let Change::Joined(user) = &change {
                     PrivateChat::rejoin(&mut self.private, user, &self.world);
-                    self.restore_volume(user);
+                    self.restore_volumes([user]);
                 }
                 if let Change::Address { id, .. } = &change
                     && self.copied_ip.is_some_and(|(uid, _)| uid == *id)
                 {
                     self.copied_ip = None;
                 }
-                if matches!(
-                    change,
-                    Change::Avatar { .. } | Change::Joined(_) | Change::Left(_)
-                ) {
+                if !self.avatars.dirty && avatars::Avatars::affected_by(&self.world, &change) {
                     self.avatars.dirty = true;
                 }
-                let membership_changed = matches!(
+                let old_room = matches!(
                     change,
                     Change::Left(_) | Change::Moved { .. } | Change::RoomDeleted(_)
-                );
-                let before = if membership_changed {
-                    cues::membership(&self.world, self.id)
-                } else {
-                    None
+                )
+                .then(|| self.room());
+                let cue = old_room.and_then(|room| {
+                    cues::change_cue(&self.world, self.id, room, &change, self.prefs.deaf)
+                });
+                let update_bookmark =
+                    matches!(change, Change::Server { .. } | Change::Avatar { id: 0, .. });
+                let deleted = match &change {
+                    Change::RoomDeleted(id) => Some(*id),
+                    _ => None,
+                };
+                let invalidate_password = match &change {
+                    Change::RoomSaved(room) if !room.locked => Some(room.id),
+                    _ => deleted,
                 };
                 let left = if let Change::Left(id) = &change {
                     Some(*id)
@@ -1596,73 +1730,81 @@ impl Client {
                     | Change::Joined(_)
                     | Change::Status { .. }
                     | Change::RoomReordered { .. } => false,
-                    Change::Moved { id, .. } => *id == self.id,
+                    Change::Renamed { id, .. } | Change::Moved { id, .. } => *id == self.id,
                     Change::Left(id) => self.selected == Pick::Person(*id),
                     _ => true,
                 };
+                if let Change::Renamed { id, name } = &change
+                    && let Some(chat) = self.private.iter_mut().find(|chat| chat.peer == *id)
+                {
+                    chat.name.clone_from(name);
+                }
+                if self.tree_index.get().is_some()
+                    && view::TreeIndex::affected_by(&self.world, &change)
+                {
+                    self.tree_index.take();
+                }
                 if let Err(e) = self.world.apply(change) {
-                    self.disconnect(format!("成员或频道状态不同步，请重新连接：{e}"), w);
-                    return;
+                    self.disconnect(format!("成员或频道状态不同步，请重新连接：{e}"), w, cx);
+                    return true;
                 }
                 if let Some(id) = left {
-                    self.members.remove(&id);
+                    if self.panel == Some(Panel::Avatar(id)) {
+                        self.close_panel(w);
+                    }
+                    if self.watched_network.is_some_and(|n| n.id == id) {
+                        self.watched_network = None;
+                    }
                     self.speaking.remove(&id);
                     if let Some(link) = &self.link {
                         link.playback.lock().unwrap().forget(id);
                     }
                 }
-                if membership_changed
-                    && let Some(cue) = cues::change_cue(
-                        before,
-                        cues::membership(&self.world, self.id),
-                        self.prefs.deaf,
-                    )
-                {
+                if let Some(cue) = cue {
                     self.play_cue(cue);
                 }
-                if refresh {
-                    self.sync_world(before.map_or_else(|| self.room(), |(room, _)| room), w, cx);
+                let mut dirty = refresh && self.sync_world(old_room, w, cx);
+                if let Some(id) = invalidate_password {
+                    self.pending_join.take_if(|join| join.room == id);
+                    dirty |= self.prefs.forget_room_password(id);
+                }
+                // Switching away from a deleted room can save its final draft.
+                if let Some(id) = deleted {
+                    self.drafts.remove(&Target::Channel(id));
+                    self.unread.remove(&Target::Channel(id));
+                    self.collapsed.remove(&id);
+                }
+                dirty |= update_bookmark && self.prefs.sync_bookmark(&self.world);
+                if dirty {
+                    self.persist();
                 }
             }
         }
+        true
     }
-    fn sync_world(&mut self, old: Id, w: &mut Window, cx: &mut Ctx) {
+    // Return whether preferences changed so a login can flush the entire snapshot once.
+    fn sync_world(&mut self, previous: Option<Id>, w: &mut Window, cx: &mut Ctx) -> bool {
         let room = self.room();
-        if self
-            .prefs
-            .sync_room_passwords(&self.world, room, &mut self.pending_join)
-        {
-            self.persist();
-        }
+        let old = previous.unwrap_or(room);
+        let mut dirty = false;
         if let Some(Panel::Join(id)) = self.panel
             && (room == id || !self.world.room(id).is_some_and(|r| r.locked))
         {
             set(&self.server_password, String::new(), w, cx);
             self.close_panel(w);
         }
-        if let Some(mark) = self
-            .prefs
-            .bookmarks
-            .iter_mut()
-            .find(|b| b.address == self.prefs.address)
-            && !mark.custom_name
-            && mark.name != self.world.name
-        {
-            mark.name.clone_from(&self.world.name);
-            self.persist();
-        }
         if room != old && room == 0 {
             self.selected = Pick::Server;
             self.switch(Target::Server, w, cx);
             self.speaking.clear();
         } else if room != old {
+            dirty = self
+                .prefs
+                .confirm_room_password(&self.world, room, &mut self.pending_join);
             self.selected = Pick::Room(room);
             self.switch(Target::Channel(room), w, cx);
-            let name = self
-                .world
-                .room(room)
-                .map_or(String::new(), |r| r.name.clone());
-            self.line(self.tab, String::new(), format!("已加入「{name}」频道"));
+            let name = self.world.room(room).map_or("", |r| r.name.as_str());
+            self.line(cx, self.tab, String::new(), format!("已加入「{name}」频道"));
             self.speaking.clear();
             let mut path = Some(room);
             while let Some(id) = path {
@@ -1678,28 +1820,42 @@ impl Client {
             self.menu = None;
             self.selected = Pick::Server
         }
-        for chat in &mut self.private {
-            if let Some(u) = self.world.user(chat.peer) {
-                chat.name.clone_from(&u.name)
-            }
-        }
         if let Some(me) = self.me()
             && me.name != self.prefs.nickname
         {
             self.prefs.nickname = me.name.clone();
-            self.persist();
+            self.refresh_messages(cx);
+            dirty = true;
         }
+        dirty
     }
     fn poll(&mut self, w: &mut Window, cx: &mut Ctx) {
+        let was_hidden = self.window_hidden;
+        self.window_hidden = native::hidden(w);
+        let changed = self.poll_updates(w, cx);
+        if self.window_hidden {
+            return;
+        }
+        if was_hidden {
+            // The chat list has its own render cache, independent of the main view.
+            self.refresh_messages(cx);
+        }
+        if changed || was_hidden {
+            cx.notify();
+        }
+    }
+    fn poll_updates(&mut self, w: &mut Window, cx: &mut Ctx) -> bool {
+        let mut changed = false;
         if self.chat_log.take_error() {
             self.line(
+                cx,
                 Target::Server,
                 String::new(),
                 "聊天日志写入失败，请检查目录权限和磁盘空间".into(),
             );
-            cx.notify();
+            changed = true;
         }
-        self.poll_avatars(w, cx);
+        changed |= self.poll_avatars(w, cx);
         if self
             .save_pending
             .is_some_and(|at| at.elapsed() >= Duration::from_millis(400))
@@ -1711,57 +1867,71 @@ impl Client {
             .is_some_and(|(_, at)| at.elapsed() >= Duration::from_millis(1500))
         {
             self.copied_ip = None;
-            cx.notify();
+            changed = true;
         }
         for error in self.cues.errors.try_iter() {
             self.audio_error = error;
-            cx.notify();
+            changed = true;
         }
         if std::mem::take(&mut self.auto_pending) {
             self.connect(cx);
-            cx.notify();
+            changed = true;
         }
         if self.binding
             && let Some(key) = native::captured()
         {
             if key != 0 {
                 self.prefs.sound.binding = key;
-                self.sync_sound(false);
+                self.sync_sound();
             }
             self.end_binding();
-            cx.notify();
+            changed = true;
         }
         if let Some(test) = &self.test {
             for event in test.events.try_iter() {
                 if let Update::Error(s) = event {
                     self.audio_error = s;
+                    changed = true;
                 }
             }
-            cx.notify();
         }
-        let Some(link) = &self.link else { return };
-        let batch = link.events.try_iter().take(512).collect::<Vec<_>>();
-        let mut changed = self.panel == Some(Panel::Settings(SettingsTab::Voice));
-        for event in batch {
+        if !self.window_hidden
+            && self.panel == Some(Panel::Settings(SettingsTab::Voice))
+            && self.refresh_voice_readout()
+        {
+            changed = true;
+        }
+        // Release the borrow before handling an event, which can drop the link.
+        for _ in 0..512 {
+            let Some(link) = &self.link else {
+                return changed;
+            };
+            let Ok(event) = link.events.try_recv() else {
+                break;
+            };
             match event {
+                Update::Quality(report) if report == self.local_quality => continue,
                 Update::Quality(report) => self.local_quality = report,
                 Update::Control(msg) => {
-                    self.handle(msg, w, cx);
-                    if self.link.is_none() {
-                        changed = true;
-                        break;
+                    if !self.handle(msg, w, cx) {
+                        continue;
                     }
                 }
-                Update::DeviceWarning(s) => self.line(Target::Server, String::new(), s),
+                Update::DeviceWarning(s) => self.line(cx, Target::Server, String::new(), s),
                 Update::Error(s) => {
                     if self.panel == Some(Panel::Settings(SettingsTab::Voice)) {
-                        self.audio_error = s.clone();
+                        self.audio_error.clone_from(&s);
                     }
-                    self.line(Target::Server, String::new(), s)
+                    self.line(cx, Target::Server, String::new(), s)
                 }
-                Update::Joined { hash, id, state } => {
+                Update::Joined {
+                    hash,
+                    id,
+                    state,
+                    status,
+                } => {
                     self.id = id;
-                    self.sent_status = state.user(id).map(|me| (me.muted, me.deaf));
+                    self.sent_status = Some(status);
                     let password = std::mem::take(&mut self.pending_password);
                     self.remember_password(&password, &hash);
                     let key = std::mem::take(&mut self.pending_admin);
@@ -1781,18 +1951,25 @@ impl Client {
                         }
                     }
                     set(&self.admin, String::new(), w, cx);
-                    set(&self.password, String::new(), w, cx);
+                    self.clear_login_password(w, cx);
                     self.advanced = false;
                     self.focus.focus(w);
                     self.prefs.pins.insert(self.prefs.address.clone(), hash);
+                    self.restore_volumes(&state.users);
+                    self.avatars.dirty = true;
+                    self.world = state;
+                    self.tree_index.take();
+                    self.snapshot_at = Instant::now();
+                    self.prefs.prune_room_passwords(&self.world);
+                    self.sync_world(Some(sonora::WAITING), w, cx);
+                    self.prefs.sync_bookmark(&self.world);
                     self.persist();
-                    self.handle(Event::Snapshot(state), w, cx);
                     let message = if self.is_admin() {
                         "已进入等候区（服务器管理员），加入频道后可通话。"
                     } else {
                         "已进入等候区，加入频道后可通话。"
                     };
-                    self.line(Target::Server, String::new(), message.into());
+                    self.line(cx, Target::Server, String::new(), message.into());
                 }
                 Update::Closed(s) => {
                     if self.id == 0 && s.contains("管理密钥") {
@@ -1800,22 +1977,14 @@ impl Client {
                         focus(&self.admin, w, cx);
                     }
                     if self.id == 0 && s.contains("服务器密码错误") {
-                        set(&self.password, String::new(), w, cx);
+                        self.clear_login_password(w, cx);
                         focus(&self.password, w, cx);
+                        if self.prefs.auto_connect.as_ref() == Some(&self.prefs.address) {
+                            self.prefs.forget_automatic_password();
+                            self.persist();
+                        }
                     }
-                    if self.id == 0
-                        && s.contains("服务器密码错误")
-                        && self.prefs.auto_connect.as_ref() == Some(&self.prefs.address)
-                    {
-                        self.prefs.forget_automatic_password();
-                        self.session_password = None;
-                        self.persist();
-                    }
-                    if self.id != 0 {
-                        set(&self.nick, self.prefs.nickname.clone(), w, cx);
-                        set(&self.draft, String::new(), w, cx);
-                    }
-                    self.disconnect(s, w);
+                    self.disconnect(s, w, cx);
                     changed = true;
                     break;
                 }
@@ -1825,39 +1994,40 @@ impl Client {
         if let Some(link) = &self.link
             && self.id != 0
         {
-            let room = self.room();
             let mut playback = link.playback.lock().unwrap();
             playback.sync_listening(&link.commands);
             let activity = playback.drain_activity().collect::<Vec<_>>();
             drop(playback);
-            for (id, (source, at)) in activity {
-                if room != 0
-                    && source == room
-                    && self.world.user(id).is_some_and(|u| u.room == room)
-                {
-                    self.speaking.insert(id, at);
+            if !activity.is_empty() {
+                let room = self.room();
+                for (id, (source, at)) in activity {
+                    if room != 0
+                        && source == room
+                        && self.world.user(id).is_some_and(|u| u.room == room)
+                    {
+                        self.speaking.insert(id, at);
+                    }
                 }
             }
             sync_status(&mut self.sent_status, &self.prefs, &link.commands);
-            let target = match self.selected {
-                Pick::Person(id) if id != self.id => Some(id),
-                _ => None,
-            };
+            let target =
+                view::watched_member(w.viewport_size().width, self.panel, self.selected, self.id)
+                    .filter(|_| !self.window_hidden);
             if self.watching != target && link.commands.try_send(Command::Watch(target)).is_ok() {
                 self.watching = target;
+                self.watched_network = None;
             }
         }
-        let n = self.speaking.len();
+        // Include the final frame that clears the last speaking indicator.
+        changed |= !self.speaking.is_empty();
         self.speaking
             .retain(|_, t| t.elapsed() < Duration::from_millis(260));
         if self.id != 0 && !self.message.is_empty() {
             let text = std::mem::take(&mut self.message);
-            self.line(Target::Server, String::new(), text);
+            self.line(cx, Target::Server, String::new(), text);
             changed = true;
         }
-        if changed || self.speaking.len() != n || !self.speaking.is_empty() {
-            cx.notify()
-        }
+        changed
     }
 }
 
@@ -1909,8 +2079,10 @@ fn main() {
                                 if !this.native_ready || !native::hide(w) {
                                     this.message =
                                         "无法创建托盘图标，请取消关闭到托盘后退出".into();
+                                    cx.notify();
+                                } else {
+                                    this.window_hidden = true;
                                 }
-                                cx.notify();
                                 false
                             } else {
                                 this.link.take();
@@ -1946,6 +2118,67 @@ mod tests {
             deaf: false,
             admin: false,
         }
+    }
+
+    #[test]
+    fn avatar_changes_use_the_member_before_removal() {
+        use super::{Change, State, avatars::Avatars};
+        let mut user = member(3, "Alice", "a");
+        let mut state = State::default();
+        assert!(!Avatars::affected_by(&state, &Change::Joined(user.clone())));
+        state.users.push(user.clone());
+        assert!(!Avatars::affected_by(&state, &Change::Left(3)));
+        user.avatar = Some("a".repeat(64));
+        assert!(Avatars::affected_by(&state, &Change::Joined(user.clone())));
+        state.users[0] = user;
+        assert!(Avatars::affected_by(&state, &Change::Left(3)));
+        assert!(Avatars::affected_by(
+            &state,
+            &Change::Avatar {
+                id: 3,
+                hash: state.users[0].avatar.clone()
+            }
+        ));
+    }
+    #[test]
+    fn typed_admin_key_overrides_saved_key_without_changing_it() {
+        let mut prefs = Preferences::default();
+        let address = prefs.address.clone();
+        prefs.pins.insert(address.clone(), "pin".into());
+        let saved = super::credentials::transform(b"stored", &address, "pin", true).unwrap();
+        prefs.admin_keys.insert(address.clone(), saved.clone());
+        assert_eq!(prefs.login_admin_key("").unwrap(), "stored");
+        assert_eq!(prefs.login_admin_key("new").unwrap(), "new");
+        assert_eq!(prefs.admin_keys[&address], saved);
+        prefs.pins.insert(address, "changed".into());
+        assert!(prefs.login_admin_key("").is_err());
+    }
+    #[test]
+    fn login_merges_bookmark_updates_and_preserves_custom_names() {
+        use super::{Bookmark, Preferences, State};
+        let mut prefs = Preferences::default();
+        prefs.bookmarks.push(Bookmark {
+            address: prefs.address.clone(),
+            name: "old".into(),
+            custom_name: false,
+            password: None,
+            avatar: None,
+        });
+        let mut world = State {
+            name: "new".into(),
+            avatar: Some("a".repeat(64)),
+            ..Default::default()
+        };
+        assert!(prefs.sync_bookmark(&world));
+        assert!(!prefs.sync_bookmark(&world));
+        assert_eq!(prefs.bookmarks[0].avatar, world.avatar);
+        assert_eq!(prefs.bookmarks[0].name, "new");
+        prefs.bookmarks[0].custom_name = true;
+        world.name = "renamed".into();
+        world.avatar = None;
+        assert!(prefs.sync_bookmark(&world));
+        assert_eq!(prefs.bookmarks[0].name, "new");
+        assert_eq!(prefs.bookmarks[0].avatar, None);
     }
 
     #[test]
@@ -2108,19 +2341,27 @@ mod tests {
             room: 7,
             entered: Some("secret".into()),
         });
-        assert!(!prefs.sync_room_passwords(&state, 0, &mut pending));
+        assert!(!prefs.confirm_room_password(&state, 0, &mut pending));
         assert!(pending.is_some());
         assert!(prefs.room_passwords.is_empty());
-        assert!(prefs.sync_room_passwords(&state, 7, &mut pending));
+        assert!(prefs.confirm_room_password(&state, 7, &mut pending));
         assert!(pending.is_none());
         assert_eq!(prefs.room_password(7).as_deref(), Some("secret"));
-        assert!(!prefs.sync_room_passwords(&state, 0, &mut pending));
+        assert!(!prefs.confirm_room_password(&state, 0, &mut pending));
+        assert!(prefs.remember_room_password(8, "other"));
+        assert!(prefs.forget_room_password(8));
+        assert!(!prefs.forget_room_password(8));
+        assert_eq!(prefs.room_password(7).as_deref(), Some("secret"));
+        assert!(prefs.remember_room_password(9, "removed offline"));
+        prefs.prune_room_passwords(&state);
+        assert!(prefs.room_password(9).is_none());
+        assert_eq!(prefs.room_password(7).as_deref(), Some("secret"));
         state.rooms[0].locked = false;
-        assert!(prefs.sync_room_passwords(&state, 0, &mut pending));
+        prefs.prune_room_passwords(&state);
         assert!(prefs.room_passwords.is_empty());
         assert!(prefs.remember_room_password(7, "changed"));
         state.rooms.clear();
-        assert!(prefs.sync_room_passwords(&state, 0, &mut pending));
+        prefs.prune_room_passwords(&state);
         assert!(prefs.room_passwords.is_empty());
     }
     #[test]
@@ -2135,11 +2376,15 @@ mod tests {
             .unwrap();
         prefs.pins.insert(host.into(), "pinned".into());
         let mut session = Some((host.to_owned(), vec![1, 2, 3]));
-        prefs.delete_bookmark(1, &mut session);
+        assert!(prefs.delete_bookmark(2, &mut session).is_none());
+        assert_eq!(prefs.delete_bookmark(1, &mut session).unwrap().name, "B");
         assert!(session.is_some());
         assert_eq!(prefs.automatic().as_deref(), Some(host));
         assert!(prefs.password_blob(host).is_some());
-        prefs.delete_bookmark(0, &mut session);
+        assert_eq!(
+            prefs.delete_bookmark(0, &mut session).unwrap().address,
+            host
+        );
         assert!(session.is_none());
         assert!(prefs.bookmarks.is_empty());
         assert!(prefs.auto_connect.is_none());
@@ -2227,6 +2472,8 @@ mod tests {
         prefs.pins.insert(addr.into(), "different".into());
         assert!(prefs.saved_password(addr).is_err());
         prefs.pins.insert(addr.into(), "pinned".into());
+        let avatar = "a".repeat(64);
+        prefs.bookmarks[0].avatar = Some(avatar.clone());
         prefs
             .save_bookmark(Some(0), "改名".into(), addr, None, true, None)
             .unwrap();
@@ -2237,6 +2484,7 @@ mod tests {
         prefs
             .save_bookmark(Some(0), "改名".into(), addr, Some("new-pass"), false, None)
             .unwrap();
+        assert_eq!(prefs.bookmarks[0].avatar, Some(avatar));
         assert_eq!(prefs.saved_password(addr).unwrap(), "new-pass");
         assert!(
             prefs
@@ -2261,6 +2509,7 @@ mod tests {
         prefs
             .save_bookmark(Some(0), "改名".into(), "other", None, true, None)
             .unwrap();
+        assert!(prefs.bookmarks[0].avatar.is_none());
         assert_eq!(prefs.saved_password("other:2303").unwrap(), "");
         assert_eq!(prefs.saved_password(addr).unwrap(), "");
     }
@@ -2297,7 +2546,7 @@ mod tests {
                 .save_bookmark(None, "".into(), "host", None, false, None)
                 .is_err()
         );
-        prefs
+        let (_, previous) = prefs
             .save_bookmark(
                 Some(0),
                 "我的服务器".into(),
@@ -2307,22 +2556,24 @@ mod tests {
                 None,
             )
             .unwrap();
+        assert!(previous.is_none());
         assert_eq!(prefs.password_blob(&cached.0), Some(cached.1.as_slice()));
         let mut prefs: Preferences =
             serde_json::from_slice(&serde_json::to_vec(&prefs).unwrap()).unwrap();
         assert!(prefs.bookmarks[0].custom_name);
         assert_eq!(prefs.bookmarks[0].name, "我的服务器");
-        prefs
+        let (saved, previous) = prefs
             .save_bookmark(None, "本机".into(), "::1", None, false, None)
             .unwrap();
-        assert_eq!(prefs.bookmarks[1].address, "[::1]:2303");
+        assert!(previous.is_none());
+        assert_eq!(saved.address, "[::1]:2303");
         assert!(
             prefs
                 .save_bookmark(Some(0), "冲突".into(), "[::1]:2303", None, true, None)
                 .is_err()
         );
         assert_eq!(prefs.automatic().as_ref(), Some(&cached.0));
-        prefs
+        let (saved, previous) = prefs
             .save_bookmark(
                 Some(0),
                 "迁移".into(),
@@ -2332,6 +2583,8 @@ mod tests {
                 Some(&cached),
             )
             .unwrap();
+        assert_eq!(saved.address, "new.example:4455");
+        assert_eq!(previous.as_ref(), Some(&cached.0));
         assert_eq!(prefs.automatic().as_deref(), Some("new.example:4455"));
         assert!(prefs.password_blob("new.example:4455").is_none());
         prefs

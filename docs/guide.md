@@ -8,7 +8,7 @@
 
 ## 首次使用
 
-1. 从 [发布页](https://github.com/biu788/Sonora/releases/latest) 分别下载客户端 `Sonora 0.8.3.zip` 或服务端 `Sonora Server 0.8.3.zip`，解压到可写目录。开服者若也参与通话，请下载两份，两端可以在同一台电脑运行。
+1. 从 [发布页](https://github.com/biu788/Sonora/releases/latest) 分别下载客户端 `Sonora 0.8.4.zip` 或服务端 `Sonora Server 0.8.4.zip`，解压到可写目录。开服者若也参与通话，请下载两份，两端可以在同一台电脑运行。
 2. 双击 `Sonora Server\Sonora Server.exe`。新服默认监听 `0.0.0.0:2303`，上限 128 人，没有预建频道和入服密码。仅本机使用可将 `bind` 改为 `127.0.0.1:2303`。跨电脑通话需要 UDP 端口可达，程序不会自动修改防火墙或路由器。
 3. 双击 `Sonora\Sonora.exe`。本机输入 `127.0.0.1`，局域网输入服务器的局域网 IP。省略端口时使用 UDP 2303。填写未被在线成员使用的昵称和必要的入服密码，点击顶部或表单里的「连接」即可登录。
 4. 首次开服时，管理员在 `server.json` 里读取随机生成的 `admin_key`，在客户端展开「管理员连接」输入密钥。填好密钥后可收起输入框，连接时仍会使用这枚密钥。服务器确认管理员身份后，客户端会在等候区提示中标明「服务器管理员」并记住密钥，可点「忘记密钥」清除。管理员点服务器名称，在详情里创建频道。对外开放前请设置入服密码。
@@ -87,8 +87,6 @@
 
 按[构建说明](../README.md#从源码构建)安装工具并打开 x64 开发者命令提示符。在项目根目录运行 `cargo build --release --locked`，即可在 `target/release/` 找到 `client.exe` 和 `server.exe`。
 
-准备新版本时，先用 `git fetch --tags` 同步标签，再运行 `cargo dist`。工具会递增当前系列的补丁版本号，更新清单、锁文件和文档，然后打包。尚未打标签的版本会沿用现有版本号。命令只在本地构建，不会推送或发布。
-
-按当前版本重新打包可运行 `cargo run --release --locked --example package`。每个 ZIP 只含一个文件夹和对应的 EXE。工具会从 `assets/sonora.svg` 生成两套多尺寸 ICO，单独更新图标可运行 `cargo run --release --locked --example icons`。
+运行 `cargo dist` 按当前版本号在本地打包。每个 ZIP 只含一个文件夹和对应的 EXE。工具会从 `assets/sonora.svg` 生成两套多尺寸 ICO，单独更新图标可运行 `cargo run --release --locked --example icons`。
 
 `cargo test --release --locked` 验证 QUIC 多客户端回环、消息与语音隔离、权限、频道和服务器编辑、日志、Opus、回听缓冲、管理密钥加密及重连。另可执行 `cargo test --release --locked --bin client enumerate_playback_and_capture -- --ignored --nocapture` 检查当前电脑的录音、播放设备。运行客户端需支持 Direct3D 11。
